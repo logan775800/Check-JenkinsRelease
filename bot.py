@@ -1458,6 +1458,12 @@ def pages_probe(t):
     txt = console_text(t["which"], t["job"], t["num"])
     url = pages_check.deploy_url(txt)
     if not url:
+        low = (txt or "").lower()
+        if "wrangler" not in low and "pages.dev" not in low:
+            # 11-30 他定：没推到 CF Pages 的（如 nginx-高防 走 SSH 传高防机）不查、结论里也不显示
+            t["fe_skip"] = True
+            return
+        # 推了 CF Pages 却没取到地址才是真异常，照旧 ❓ 提示
         t["fe"] = {"verdict": "unknown", "why": "构建日志里没找到部署地址（Deployment complete 那行）"}
         return
     prev = []        # [(构建号, 部署地址)] 新→旧
@@ -1819,6 +1825,8 @@ def run_release(p, user, client, resume=None):
                     except Exception as e:
                         log.exception("pages check %s", t["job"])
                         t["fe"] = {"verdict": "unknown", "why": "%s: %s" % (type(e).__name__, str(e)[:120])}
+                    if t.get("fe_skip"):
+                        continue                 # 不是 CF Pages 部署，不记检查
                     fe = t.get("fe") or {}
                     rlog(event="pages_check", site=site, job=t["job"], num=t.get("num"), verdict=fe.get("verdict"),
                          url=fe.get("url"), new=fe.get("new"), known=fe.get("known"), live=fe.get("live"),
