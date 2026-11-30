@@ -429,6 +429,7 @@ HELP = """*jenkins-bot 操作用法*  （频道里 @jenkins-bot 加指令；私�
 3. 发某个站（全部服务）：`@jenkins-bot ar107` ；一次最多 5 个站：`@jenkins-bot ar107 ar108`
 4. 机器人回发布计划 → 核对视图和分支 → 点 *确认发布* （一次 @ 多个站时末尾有 *全部确认发布* ）
 5. 发完线程里回结论表（每个服务的实际分支、构建号、时间、代码版本）→ 接着 @ 下一个站
+　 一次 @ 多个站的，全部发完线程末尾再汇总一行：🎉 *AR045 AR044 AR099 部署更新完成*（有失败/取消会列出是哪个站）
 
 *二、单独发某个视图*  （临时需求；写法：视图名 + 站点 + 分支，分支只这一次有效，不改服务清单）
 视图名照 Jenkins 现在的叫法写（前面的 Old- 可省），旧叫法也认：
@@ -1138,6 +1139,12 @@ def cmd_plan(channel, text, thread, say, view=None):
             ready.append((pid, p))
         else:
             blocked.append(s)
+    # 11-30 他要的：一条 @ 发几个站，全部发完在线程末尾汇总一行，不用逐条看各站结论
+    if len(ready) >= 2:
+        bid = _batch_new(channel, thread, ready, blocked)
+        with _plans_lock:
+            for _, p in ready:
+                p["batch"] = bid
     # 11-13 他要的：一条消息多个站（如 web-pages 重发几个站）一个个点太慢 → 末尾给「全部确认」
     if len(ready) >= 2:
         lines = ["*%d 个站的计划都没问题，可以一起确认*" % len(ready)]
@@ -1159,6 +1166,116 @@ def cmd_plan(channel, text, thread, say, view=None):
             {"type": "context", "elements": [{"type": "mrkdwn",
              "text": "上面每个站的按钮也还能单独点；点过的站不会被重复触发。15 分钟内有效。"}]}]
         say(text="\n".join(lines), blocks=blocks, thread_ts=thread)
+
+
+# ---------------------------------------------------------------- 一条 @ 多个站：全部发完汇总一行
+BATCH_KEEP = 2 * 86400          # 批次记录留 2 天（重发后还能更新汇总），过期的出新批次时顺手清掉
+
+
+def _batch_new(channel, thread, ready, blocked):
+    """ready = [(pid, plan)]：有确认按钮的站才算批次成员（没按钮的点不了，等它只会卡住汇总）。"""
+    bid = uuid.uuid4().hex[:10]
+    now = time.time()
+    with _state_lock:
+        bs = STATE.setdefault("batches", {})
+        for k in [k for k, v in bs.items() if now - v.get("at", 0) > BATCH_KEEP]:
+            bs.pop(k)
+        bs[bid] = {"sites": [p["site"] for _, p in ready], "pids": {p["site"]: pid for pid, p in ready},
+                   "blocked": list(blocked), "channel": channel, "thread": thread, "at": now,
+                   "res": {}, "sig": ""}
+        save_state(STATE)
+    return bid
+
+
+def batch_mark(bid, site, res, client, note=""):
+    """某站结束：res = ok 全部成功 / bad 有失败或发错 / cancel 点了取消。记下后看整批是不是都结束了。
+    出错也不影响发版本身：汇总只是附加的一行。"""
+    if not bid:
+        return
+    try:
+        with _state_lock:
+            b = (STATE.get("batches") or {}).get(bid)
+            if not b or site not in b["sites"]:
+                return
+            b["res"][site] = {"r": res, "note": note}
+            save_state(STATE)
+        batch_check(bid, client)
+    except Exception:
+        log.exception("batch_mark %s %s", bid, site)
+
+
+def batch_check(bid, client):
+    """成员都有了结果（或计划过期/没确认）→ 线程末尾发一行汇总。
+    同一份结果只发一次（两个站同时结束也只发一条）；重发后结果变了再发一条「重发后更新」。"""
+    with _plans_lock:
+        running, plans = set(RUNNING), dict(PLANS)
+    now = time.time()
+    with _state_lock:
+        b = (STATE.get("batches") or {}).get(bid)
+        if not b:
+            return
+        res, idle = b["res"], []
+        for s in b["sites"]:
+            if s in running:
+                return                                   # 还有站在发（含重发中）
+            if s not in res:
+                pp = plans.get(b["pids"].get(s))
+                if pp and now - pp["at"] <= PLAN_TTL:
+                    # 还有站的确认按钮有效、没点：等它。它要是一直不点，过期时没有任何事件会再叫我 → 定个时到点再查
+                    due = pp["at"] + PLAN_TTL + 5
+                    if res and b.get("recheck_at") != due:
+                        b["recheck_at"] = due
+                        tm = threading.Timer(max(1, due - now), batch_check, args=(bid, client))
+                        tm.daemon = True
+                        tm.start()
+                    return
+                idle.append(s)                           # 没点确认、计划已失效
+        if not any(v["r"] in ("ok", "bad") for v in res.values()):
+            return                                       # 一个站都没真发（全取消/全过期）就不发
+        sig = json.dumps([res, idle], sort_keys=True, ensure_ascii=False)
+        if sig == b.get("sig"):
+            return
+        again = bool(b.get("sig"))
+        b["sig"] = sig
+        save_state(STATE)
+        sites, channel, thread, blocked = list(b["sites"]), b["channel"], b["thread"], b.get("blocked") or []
+    text = batch_text(sites, res, idle, blocked, again)
+    client.chat_postMessage(channel=channel, thread_ts=thread, text=text, blocks=_sections(text))
+
+
+def batch_text(sites, res, idle, blocked, again=False):
+    ok = [s for s in sites if (res.get(s) or {}).get("r") == "ok"]
+    bad = [s for s in sites if (res.get(s) or {}).get("r") == "bad"]
+    cancel = [s for s in sites if (res.get(s) or {}).get("r") == "cancel"] + list(idle)
+    names = " ".join(sites)
+    pre = "（重发后更新）" if again else ""
+    if len(ok) == len(sites):
+        lines = ["🎉 *%s 部署更新完成*  %d/%d 站全部发布成功%s" % (names, len(ok), len(sites), pre)]
+    else:
+        lines = ["⚠ *%s 批量发版结束*  没有全部成功%s" % (names, pre)]
+        if ok:
+            lines.append("✅ 成功 %d：%s" % (len(ok), "、".join(ok)))
+        if bad:
+            lines.append("❌ 有失败/发错 %d：%s　看上面各站的结论，有「重发失败的」按钮" % (len(bad), "、".join(bad)))
+        if cancel:
+            lines.append("⏹ 取消或没确认 %d：%s　没有触发" % (len(cancel), "、".join(cancel)))
+    notes = ["%s%s" % (s, res[s]["note"]) for s in sites if (res.get(s) or {}).get("note")]
+    if notes:
+        lines.append("ℹ 成功但有检查没查成（❓）：%s　要手动看一眼" % "；".join(notes))
+    if blocked:
+        lines.append("_不含 %s（计划有问题没给确认按钮）_" % "、".join(blocked))
+    return "\n".join(lines)
+
+
+def _unchecked_note(targets, probe):
+    """结论是成功、但前端/后台检查没查成（❓）的，汇总里提一句，别让「全部成功」盖住。"""
+    bits = []
+    n = len([t for t in targets if (t.get("fe") or {}).get("verdict") == "unknown"])
+    if n:
+        bits.append("前端 %d 个" % n)
+    if probe and probe[0] in ("unknown", "unavailable"):
+        bits.append("后台")
+    return ("（%s没查成）" % "、".join(bits)) if bits else ""
 
 
 def _same_tag(t):
@@ -1251,7 +1368,7 @@ def _persist(p, user, started, targets):
         STATE.setdefault("running", {})[p["site"]] = {
             "site": p["site"], "disp": p.get("disp", ""), "channel": p["channel"], "ts": p["ts"],
             "thread": p.get("thread"), "user": user, "started": started, "targets": targets,
-            "adhoc": bool(p.get("adhoc"))}
+            "adhoc": bool(p.get("adhoc")), "batch": p.get("batch")}
         save_state(STATE)
 
 
@@ -1495,6 +1612,7 @@ def run_release(p, user, client, resume=None):
         targets, started = resume["targets"], resume["started"]
     else:
         targets, started = [dict(t) for t in p["targets"]], time.time()
+    outcome = ["bad", "发布过程出错"]          # 批量汇总用；正常走完会改成真实结论
 
     def render(final=False):
         head = "*%s %s* %s（%s 确认）" % (site, p.get("disp", ""), "发布结束" if final else "发布中",
@@ -1721,6 +1839,10 @@ def run_release(p, user, client, resume=None):
                     log.warning("console tail %s: %s", t["job"], e)
         # 4b. 结论单独发一条，@ 确认人，方便手机上看到推送；有失败的带「重发失败的」按钮
         text = summary_text(site, p.get("disp", ""), targets, user, started, probe)
+        if all(_verdict(t)[2] == "ok" for t in targets):
+            outcome[:] = ["ok", _unchecked_note(targets, probe)]
+        else:
+            outcome[:] = ["bad", ""]
         blocks = _sections(text)
         retry = [t for t in targets if _retryable(t)]
         with _plans_lock:
@@ -1730,7 +1852,7 @@ def run_release(p, user, client, resume=None):
         if retry:
             pid = uuid.uuid4().hex[:12]
             rp = {"site": site, "disp": p.get("disp", ""), "channel": channel, "thread": thread,
-                  "at": time.time(), "summary": text,
+                  "at": time.time(), "summary": text, "batch": p.get("batch"),
                   "head": "*%s %s 重发失败的 %d 个*" % (site, p.get("disp", ""), len(retry)),
                   "targets": [{k: t[k] for k in ("which", "view", "job", "pname", "value", "admin_ver") if k in t}
                               for t in retry]}
@@ -1755,6 +1877,8 @@ def run_release(p, user, client, resume=None):
         with _plans_lock:
             LIVE.pop(site, None)
             RUNNING.discard(site)
+        # 先摘 RUNNING 再记结果：两个站同时结束时，后记的那个一定看得到对方已结束
+        batch_mark(p.get("batch"), site, outcome[0], client, outcome[1] if outcome[0] == "ok" else "")
 
 
 def _post_early_fail(p, site, t, thread, client):
@@ -1782,7 +1906,7 @@ def resume_all(client):
     """机器人启动时接着跟踪重启前没发完的站点。"""
     for site, r in list((STATE.get("running") or {}).items()):
         p = {"site": site, "disp": r.get("disp", ""), "channel": r["channel"], "ts": r["ts"], "thread": r.get("thread"),
-             "adhoc": r.get("adhoc", False)}
+             "adhoc": r.get("adhoc", False), "batch": r.get("batch")}
         with _plans_lock:
             RUNNING.add(site)
         try:
@@ -1901,14 +2025,16 @@ def on_cancel_all(ack, body, client):
         for item in body["actions"][0]["value"].split(","):
             p = PLANS.pop(item.partition(":")[0], None)
             if p:
-                sites.append(p["site"])
+                sites.append((p["site"], p.get("batch")))
                 try:
                     client.chat_update(channel=body["channel"]["id"], ts=p["ts"], text="已取消 %s" % p["site"],
                                        blocks=_sections("~%s~\n已取消，没有触发任何构建。" % p["head"]))
                 except Exception:
                     log.exception("cancel_all update failed")
-    txt = "已全部取消%s，没有触发任何构建。" % (("：" + "、".join(sites)) if sites else "")
+    txt = "已全部取消%s，没有触发任何构建。" % (("：" + "、".join(s for s, _ in sites)) if sites else "")
     client.chat_update(channel=body["channel"]["id"], ts=body["message"]["ts"], text=txt, blocks=_sections(txt))
+    for s, bid in sites:
+        batch_mark(bid, s, "cancel", client)
 
 
 def _run_confirmed(p, user, ch, client):
@@ -1943,6 +2069,8 @@ def on_cancel(ack, body, client):
     txt = "已取消%s，没有触发任何构建。" % ((" " + p["site"]) if p else "")
     client.chat_update(channel=body["channel"]["id"], ts=body["message"]["ts"], text=txt,
                        blocks=_sections("~%s~\n%s" % (p["head"] if p else "", txt) if p else txt))
+    if p:
+        batch_mark(p.get("batch"), p["site"], "cancel", client)
 
 
 # ---------------------------------------------------------------- 入口
