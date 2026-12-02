@@ -126,13 +126,90 @@ _ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 # 报错行：dotnet 的 error CSxxxx/MSBxxxx、各种 Exception、npm ERR!、git fatal 等；warning 行一律不要
 _ERR = re.compile(r"(\berror\b|Exception\b|\bFAILED\b|\bfatal:|npm ERR!|\bERROR\b|Traceback)", re.I)
 _WARN = re.compile(r"\bwarning\b|\b0 Error\(s\)", re.I)     # 「0 Error(s)」是编译汇总，不是报错
+# 中文报错（12-02 AR041 打包仓库：「批量预检失败」「ar041: H5 目录缺少有效的 h5-build.json」英文关键词全没命中）
+_ERR_CN = re.compile(r"失败|错误|缺少|异常|未找到|找不到|不存在")
+# 失败落点：命令以非 0 退出的那一行。真正原因通常就在它前面几行，不管是中文/英文/自定义格式
+_FAIL_POINT = re.compile(r"Command failed with exit code|script returned exit code|exited with code [1-9]"
+                         r"|returned non-zero exit status", re.I)   # 不含 dotnet 的 Build FAILED：它前面全是 warning，error 行①已抓到
+_GENERIC_FAIL = re.compile(r"^ERROR: script returned exit code", re.I)   # Jenkins 收尾那句，最后兜底才用
+_TS = re.compile(r"^\[\d{4}-\d\d-\d\dT[\d:.]+Z\]\s*")                    # timestamps 插件加的时间前缀
 
 
-def console_errors(which, job, num, max_err=8, tail=3, max_bytes=8 * 1024 * 1024):
+def _is_err(ln):
+    body = _TS.sub("", ln)
+    if body.startswith("+ "):                    # shell 回显的命令本身（如 echo "npm ci 失败…"）不是报错
+        return False
+    if _WARN.search(body):
+        return False
+    return bool(_ERR.search(body) or _ERR_CN.search(body))
+
+
+def pick_errors(lines, max_err=8, ctx=5, tail=3, budget=3300):
     """
-    失败原因：整份日志里挑报错行（完整显示，不截断）+ 最后几行。
+    从（已去 ANSI 的）日志行里挑失败原因，按日志原顺序返回：
+      ① 报错行：英文关键词 + 中文关键词（shell 回显行除外）
+      ② 失败落点前 ctx 行：12-02 AR041 真正报错是中文、正好在倒数第 4 行，①②任一都能兜住
+      ③ 最后 tail 行
+    总长控制在 budget 内（Slack 那边还会截 3500）：超了先丢最早的报错行，离失败点近的保留。
+    """
+    lines = [ln.rstrip() for ln in lines]
+    lines = [ln for ln in lines if _TS.sub("", ln).strip() and not ln.lstrip().startswith("[Pipeline]")]
+    if not lines:
+        return []
+    err_idx, seen = [], set()
+    for i, ln in enumerate(lines):
+        if _is_err(ln) and ln not in seen:
+            seen.add(ln)
+            err_idx.append(i)
+    err_idx = err_idx[-max_err:]                 # 报错多时取最后几条（越靠后越接近真正失败点）
+
+    ctx_idx = []
+    fps = [i for i, ln in enumerate(lines) if _FAIL_POINT.search(_TS.sub("", ln))]
+    specific = [i for i in fps if not _GENERIC_FAIL.search(_TS.sub("", lines[i]))]
+    fp = specific[-1] if specific else (fps[-1] if fps else None)
+    if fp is not None:                           # 往前取 ctx 行有内容的（warning 不算）
+        j = fp - 1
+        while j >= max(0, fp - 30) and len(ctx_idx) < ctx:     # 最多往前看 30 行，免得跑到不相干的地方
+            if not _WARN.search(lines[j]) and not _FAIL_POINT.search(_TS.sub("", lines[j])):
+                ctx_idx.append(j)
+            j -= 1
+        ctx_idx.append(fp)
+
+    if not err_idx and not ctx_idx:              # 啥都没认出 → 退回看尾巴
+        return [ln[:300] for ln in lines[-20:]]
+
+    keep = sorted(set(err_idx) | set(ctx_idx))
+    keep_set = set(keep)
+    last = [i for i in range(max(0, len(lines) - tail), len(lines)) if i not in keep_set]
+
+    def cut(i):
+        return lines[i][:800] if i in keep_set else lines[i][:300]
+
+    def total(ks):
+        return sum(len(cut(i)) + 1 for i in ks) + sum(len(cut(i)) + 1 for i in last) + 2
+    must = set(ctx_idx)
+    while total(keep) > budget and any(i not in must for i in keep):
+        keep.remove(next(i for i in keep if i not in must))   # 先丢最早的、非失败点附近的报错行
+
+    out, prev = [], None
+    for i in keep:
+        if prev is not None and i != prev + 1:
+            out.append("…")
+        out.append(cut(i))
+        prev = i
+    if last:
+        if last[0] != prev + 1:
+            out.append("…")
+        out += [cut(i) for i in last]
+    return out
+
+
+def console_errors(which, job, num, max_bytes=8 * 1024 * 1024, **kw):
+    """
+    失败原因：整份日志里挑报错行 + 失败落点前几行 + 最后几行（见 pick_errors）。
     10-17 AR035 WebExtendApi：最后 20 行里 19 行是编译警告，真正的报错只有一行
     「error MSB3030 …nlog.config not found」，还被截在 200 字符看不到是哪个文件 —— 只取尾巴不够。
+    12-02 AR041 Pages：真正报错是中文「H5 目录缺少有效的 h5-build.json」，只显示了 ELIFECYCLE/exit code —— 补中文+落点前文。
     """
     base, u, t = _cred(which)
     req = urllib.request.Request(base + "/job/%s/%s/consoleText" % (q(job), num))
@@ -140,18 +217,7 @@ def console_errors(which, job, num, max_err=8, tail=3, max_bytes=8 * 1024 * 1024
     req.add_header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) JenkinsReleaseBot/1.0")
     with urllib.request.urlopen(req, timeout=60, context=_ssl_ctx()) as r:
         raw = r.read(max_bytes)
-    lines = [_ANSI.sub("", ln).rstrip() for ln in raw.decode("utf-8", "replace").splitlines()]
-    lines = [ln for ln in lines if ln.strip() and not ln.lstrip().startswith("[Pipeline]")]
-    errs, seen = [], set()
-    for ln in lines:
-        if _ERR.search(ln) and not _WARN.search(ln) and ln not in seen:
-            seen.add(ln)
-            errs.append(ln[:800])
-    errs = errs[-max_err:]                       # 报错多时取最后几条（越靠后越接近真正失败点）
-    last = [ln[:300] for ln in lines[-tail:] if ln[:800] not in errs]
-    if not errs:                                  # 没认出报错行就退回看尾巴
-        return [ln[:300] for ln in lines[-20:]]
-    return errs + (["…"] if last else []) + last
+    return pick_errors([_ANSI.sub("", ln) for ln in raw.decode("utf-8", "replace").splitlines()], **kw)
 
 
 def console_text(which, job, num, max_bytes=8 * 1024 * 1024):
