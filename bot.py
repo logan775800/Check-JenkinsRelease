@@ -32,7 +32,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 import app
 import pages_check
@@ -105,7 +105,15 @@ STATE = load_state()
 PLANS = {}                  # plan_id -> 计划（只在内存：机器人重启后旧按钮自然失效）
 RUNNING = set()             # 正在发布的站点，防止同一站点并发两次
 LIVE = {}                   # 站点 -> 正在跟踪的 targets（「马上重发」把失败的 job 塞回这一轮，由 run_release 重新触发+跟踪）
+PAGES_RUN = set()           # 正在发布、且这一轮含 H5Web（前端）job 的站点 —— 「今天第一个前端」闸门用
 _plans_lock = threading.Lock()
+
+# 12-07 小灰：每天第一次发前端不能批量，要先发一个，不然 k8s 出口流量丢包、影响线上业务。
+# Logan 定：亚美时间（UTC+4，和迪拜同一时区、都没有夏令时）每天 06:00 起算新的一天，
+# 当天第一个 H5Web job「成功结束」之前，同一时间只允许一个站在发前端；成功后恢复批量。
+# 写死 UTC+4，不跟容器 TZ 走（BOT_TZ 改了也不影响这条规则）。BOT_PAGES_WARM_HOUR=-1 关掉。
+WARM_TZ = timezone(timedelta(hours=4))
+WARM_HOUR = int(os.environ.get("BOT_PAGES_WARM_HOUR", "6"))
 
 # ---------------------------------------------------------------- Jenkins 访问
 AR, ADMIN = "ar", "admin"
@@ -333,6 +341,67 @@ def jenkins_index(force=False):
         return jobs
 
 
+# ---------------------------------------------------------------- 每天第一个前端单独发（12-07）
+def warm_cutoff(now=None):
+    """「今天」从哪一刻算起：最近一个亚美时间 06:00（06:00 之前算前一天）。"""
+    d = datetime.fromtimestamp(now if now is not None else time.time(), WARM_TZ)
+    c = d.replace(hour=WARM_HOUR, minute=0, second=0, microsecond=0)
+    if d < c:
+        c -= timedelta(days=1)
+    return c.timestamp()
+
+
+def has_pages(targets):
+    return any(t.get("which") == AR and t.get("view") in app.PAGES_VIEWS for t in targets or [])
+
+
+def warm_mark(job, ts, src):
+    """记下今天已经有前端成功发过（之后就能批量）。只记当天第一次，后面的不覆盖。"""
+    with _state_lock:
+        w = STATE.get("pages_warm") or {}
+        if w.get("ts", 0) >= warm_cutoff():
+            return
+        STATE["pages_warm"] = {"ts": ts, "job": job, "src": src}
+        save_state(STATE)
+    log.info("pages warm: %s %s (%s)", job, fmt_ts(ts), src)
+
+
+def pages_warm(jobs=None):
+    """今天（06:00 起）有没有前端成功发过。返回 (True, 说明) / (False, Jenkins 上正在构建的前端 job 列表)。
+    机器人自己发成功的会记在 state；有人在 Jenkins 上手点的，从各 H5Web job 最后一次构建里找
+    （只看 lastBuild：它后面又在构建就看不到前一次，所以一旦查到就记进 state，不再依赖它）。"""
+    if WARM_HOUR < 0:
+        return True, "规则已关闭"
+    cut = warm_cutoff()
+    w = STATE.get("pages_warm") or {}
+    if w.get("ts", 0) >= cut:
+        return True, "%s %s" % (w.get("job", ""), fmt_ts(w["ts"]))
+    if jobs is None:
+        try:
+            jobs = jenkins_index()
+        except Exception as e:
+            log.warning("pages_warm index: %s", e)
+            jobs = {}                  # 查不到 Jenkins 就按「还没发过」处理（宁可多拦一次）
+    pages = [(n, j) for n, j in jobs.items() if j["comp"] == "Pages" and j["ts"] >= cut]
+    hit = sorted((j["ts"], n) for n, j in pages if not j["building"] and j["result"] == "SUCCESS")
+    if hit:
+        warm_mark(hit[0][1], hit[0][0], "jenkins")
+        return True, "%s %s" % (hit[0][1], fmt_ts(hit[0][0]))
+    return False, sorted(n for n, j in pages if j["building"])
+
+
+def _warm_why(site, running, busy):
+    """今天还没发成功过前端时：别的站（机器人在发的 running，或 Jenkins 上正在构建的前端 job busy）
+    已经在发第一个了 → 返回拦下的原因；没人在发 → None（放行，它就是第一个）。不加锁，调用方自己管。"""
+    mine = sorted(s for s in running if s != site)
+    who = mine + [n for n in busy if app.site_of(n) not in mine and app.site_of(n) != site]
+    if not who:
+        return None
+    return ("⛔ 今天（亚美时间 %02d:00 起）还没有前端发成功过，第一个前端必须单独发，不然 k8s 出口流量丢包影响线上。\n"
+            "现在 %s 的前端正在发，等它 *成功* 后再确认 %s（计划 15 分钟内有效，过期了重新 @我）。"
+            % (WARM_HOUR, "、".join(who), site))
+
+
 def resolve_value(expect, comp, jobs):
     """
     发布单里的值 -> 真正要传给 Jenkins 的参数值。
@@ -532,6 +601,7 @@ HELP = """*jenkins-bot 操作用法*  （频道里 @jenkins-bot 加指令；私�
 *五、规则*
 • 机器人只发 *Old-xxx 视图* 和 *H5Web* 的 job（带国家后缀的那套，如 `AR001-LotteryApi-印度-82Bet`）；新流程 *Build + Fast-xxx 视图* （先编一次包再批量发）机器人不发、也不核对，走 Jenkins 上的「全站发布」
 • 只有授权的人点「确认发布」「重发」才生效；计划 15 分钟内有效，点一次就失效
+• *每天第一个前端单独发* ：亚美时间每天 06:00 起算，当天第一个 H5Web（前端）job 发 *成功* 之前，同一时间只能一个站发前端（批量会让 k8s 出口流量丢包、影响线上）；这时一次 @ 多个站不给「全部确认」，别的站点确认会被拦下；第一个成功后恢复批量。Jenkins 上手点的前端成功了也算
 • 参数明确传入，不用 Jenkins 默认值；分支简写自动展开（v3-uat → feature/v3-uat）
 • 后台 build_admin 同一版本只打一次包，版本对上就直接发本站后台
 • 结论标记：✅ 成功　❌ 失败　⚠ 发错（构建成功但实际分支不对）　⏭ 跳过（触发时正在构建）
@@ -1173,6 +1243,7 @@ def cmd_plan(channel, text, thread, say, view=None):
     # （10-17 他把「沿用」去掉了：每次发版都重发清单）。
     stale = used_list and time.time() - ch.get("at", 0) > STALE_SERVICES
     jobs = None
+    warm = None                               # 今天（亚美 06:00 起）有没有前端发成功过；第一次用到时再查
     ready, blocked = [], []                   # 多站时汇总「全部确认」用
     for s in sites:                           # 一个站一条消息、一组按钮，各确认各的
         if s in RUNNING:                      # 正在发的站：直接给当前进度，不出新计划
@@ -1181,6 +1252,15 @@ def cmd_plan(channel, text, thread, say, view=None):
         if jobs is None:
             jobs = jenkins_index(force=True)  # 出计划用最新状态：要据此判断「正在构建」
         p = build_plan(s, comps, g, jobs)
+        if has_pages(p["targets"]):
+            if warm is None:
+                warm = pages_warm(jobs)
+            if not warm[0]:
+                with _plans_lock:
+                    why = _warm_why(s, PAGES_RUN, warm[1])
+                p["head"] += ("\n⛔ _今天（亚美时间 %02d:00 起）还没有前端发成功过，现在别的站正在发第一个前端：等它成功后再点确认_"
+                              % WARM_HOUR) if why else \
+                    ("\n☝ _今天（亚美时间 %02d:00 起）第一次发前端：先单独发这一个站，前端成功后才能批量_" % WARM_HOUR)
         if vbranch:
             p["head"] += "\n_只发：%s · 临时指定分支 `%s`（不改服务清单）_" % (
                 "、".join(_view_name(n) for n, _ in names), vbranch)
@@ -1211,6 +1291,15 @@ def cmd_plan(channel, text, thread, say, view=None):
         with _plans_lock:
             for _, p in ready:
                 p["batch"] = bid
+    # 12-07 每天第一个前端单发：今天还没前端发成功过、又有 ≥2 个站要发前端 → 不给「全部确认」
+    pages_ready = [p["site"] for _, p in ready if has_pages(p["targets"])]
+    if len(ready) >= 2 and len(pages_ready) >= 2 and warm is not None and not warm[0]:
+        say(text="⛔ *今天（亚美时间 %02d:00 起）还没有前端发成功过，这次不能批量*（小灰：每天第一次发前端批量发会让 "
+                 "k8s 出口流量丢包，影响线上）\n① 先点上面 *%s* 的「确认发布」单独发一个\n"
+                 "② 等它前端（H5Web）发布成功，再点其它站的确认，或重新 `@jenkins-bot %s` 批量发（计划 15 分钟内有效）\n"
+                 "_第一个没发完时点别的站会被拦下；不含前端的计划不受影响_"
+                 % (WARM_HOUR, pages_ready[0], " ".join(pages_ready[1:])), thread_ts=thread)
+        return
     # 11-13 他要的：一条消息多个站（如 web-pages 重发几个站）一个个点太慢 → 末尾给「全部确认」
     if len(ready) >= 2:
         lines = ["*%d 个站的计划都没问题，可以一起确认*" % len(ready)]
@@ -1837,6 +1926,9 @@ def run_release(p, user, client, resume=None):
                             "lastBuiltRevision[SHA1,branch[name]],causes[userName,shortDescription]]"))
                         if not b.get("building") and b.get("result"):
                             t.update(state="done", build=app.read_build(b))
+                            # 前端一成功就放开批量，不用等同站其它服务（12-07 每天第一个前端单发）
+                            if t["which"] == AR and t["view"] in app.PAGES_VIEWS and b.get("result") == "SUCCESS":
+                                warm_mark(t["job"], time.time(), "bot %s" % site)
                 except urllib.error.HTTPError as e:
                     if e.code == 404 and t["state"] == "queued":
                         # 队列项刚被回收、构建号还没写回；连着几轮都 404 就按开始时间去 job 上找
@@ -1951,6 +2043,7 @@ def run_release(p, user, client, resume=None):
         with _plans_lock:
             LIVE.pop(site, None)
             RUNNING.discard(site)
+            PAGES_RUN.discard(site)
         # 先摘 RUNNING 再记结果：两个站同时结束时，后记的那个一定看得到对方已结束
         batch_mark(p.get("batch"), site, outcome[0], client, outcome[1] if outcome[0] == "ok" else "")
 
@@ -1983,6 +2076,9 @@ def resume_all(client):
              "adhoc": r.get("adhoc", False), "batch": r.get("batch")}
         with _plans_lock:
             RUNNING.add(site)
+            if has_pages([t for t in r.get("targets") or []
+                          if t.get("state") in ("queued", "running", "triggering", "retry_req")]):
+                PAGES_RUN.add(site)
         try:
             client.chat_postMessage(channel=r["channel"], thread_ts=r.get("thread") or r["ts"],
                                     text="ℹ 机器人刚重启过，接着跟踪 %s 的发布结果。" % site)
@@ -1993,7 +2089,12 @@ def resume_all(client):
 
 def _start_plan(pid, user, ch, client, msg_ts=None):
     """确认一份计划并开始发布。返回 None=已开始；否则返回没开始的原因（给人看的）。
-    单站「确认」和多站「全部确认」都走这里：失效/同站并发/点过即摘 的规则只有一份。"""
+    单站「确认」和多站「全部确认」都走这里：失效/同站并发/点过即摘/今天第一个前端 的规则只有一份。"""
+    with _plans_lock:
+        p0 = PLANS.get(pid)
+    pages = bool(p0) and has_pages(p0["targets"])
+    # 查 Jenkins 要联网，放在锁外先查；锁里再看 PAGES_RUN（两个确认几乎同时点，也只放行一个）
+    warm, busy = (True, []) if not pages else pages_warm()
     with _plans_lock:
         p = PLANS.get(pid)
         if not p or time.time() - p["at"] > PLAN_TTL:
@@ -2002,8 +2103,14 @@ def _start_plan(pid, user, ch, client, msg_ts=None):
                 (p["site"],) * 2 if p else ("这个站", "站点编号"))
         if p["site"] in RUNNING:
             return "%s 正在发布中，等这次结束再来。" % p["site"]
+        if pages and not warm:
+            why = _warm_why(p["site"], PAGES_RUN, busy)
+            if why:
+                return why
         PLANS.pop(pid)                 # 先摘掉：连点两下 / 单站和全部确认各点一次，都不会触发两遍
         RUNNING.add(p["site"])
+        if pages:
+            PAGES_RUN.add(p["site"])
         if msg_ts:
             p["ts"] = msg_ts
     _run_confirmed(p, user, ch, client)
