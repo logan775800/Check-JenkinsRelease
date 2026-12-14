@@ -2323,6 +2323,68 @@ def on_message(event, say):
     _reply(event, say, None)
 
 
+class _SocketWatchdog(logging.Handler):
+    """Socket Mode 卡死自愈（12-13 事故：BrokenPipe 每 10 秒重连 40 小时，容器一直 Up、@ 全收不到）。
+
+    slack_sdk 自带客户端出错只打日志不抛异常，所以在日志上数：WATCH_WINDOW 秒内
+    连接出错（on_error invoked / Reconnecting）达到 WATCH_MAX 次 → 频道里说一声 → 进程退出，
+    compose restart: always 拉起，resume_all 续跟在发的站。正常情况几小时才重连一次，远到不了阈值。
+    BOT_SOCKET_WATCH_MAX=0 关闭。
+    """
+    WATCH_MAX = int(os.environ.get("BOT_SOCKET_WATCH_MAX", "10"))
+    WATCH_WINDOW = int(os.environ.get("BOT_SOCKET_WATCH_WINDOW", "300"))
+    _PAT = ("on_error invoked", "seems to be already closed. Reconnecting")
+
+    def __init__(self, client=None, channel=None, exit_fn=None):
+        super().__init__(level=logging.INFO)
+        self.client, self.channel = client, channel
+        self.exit_fn = exit_fn or (lambda: os._exit(3))
+        self.hits = []
+        self.fired = False
+
+    def emit(self, record):
+        if self.fired or self.WATCH_MAX <= 0:
+            return
+        try:
+            msg = record.getMessage()
+        except Exception:
+            return
+        if not any(p in msg for p in self._PAT):
+            return
+        now = time.time()
+        self.hits = [t for t in self.hits if now - t < self.WATCH_WINDOW] + [now]
+        if len(self.hits) < self.WATCH_MAX:
+            return
+        self.fired = True
+        threading.Thread(target=self._bail, args=(msg,), daemon=True).start()
+
+    def _bail(self, last):
+        why = (f"Slack 连接 {self.WATCH_WINDOW // 60} 分钟内出错 {len(self.hits)} 次"
+               f"（最近一次：{last[:120]}），自动重启机器人")
+        log.error("socket watchdog: %s", why)
+        # 一直连不上会反复重启：频道通知 1 小时最多一次，防刷屏（时间戳存 state 目录，重启不丢）
+        stamp = os.path.join(os.path.dirname(STATE_FILE) or ".", "socket_watchdog.last")
+        try:
+            quiet = time.time() - os.path.getmtime(stamp) < 3600
+        except OSError:
+            quiet = False
+        if quiet:
+            log.error("socket watchdog: 1 小时内已通知过，这次不发频道")
+        elif self.client and self.channel:
+            try:
+                open(stamp, "w").close()
+            except OSError:
+                pass
+            try:   # Web API 走 HTTP，不依赖坏掉的 Socket 连接
+                self.client.chat_postMessage(
+                    channel=self.channel,
+                    text=f"⚠️ jenkins-bot：{why}。期间 @ 我的消息可能没收到，重启后请重新 @ 一次。")
+            except Exception as e:
+                log.error("socket watchdog: 频道通知失败 %s", e)
+        logging.shutdown()
+        self.exit_fn()
+
+
 if __name__ == "__main__":
     if not (J_USER and J_TOKEN and app.JENKINS_URL):
         raise SystemExit("缺 JENKINS_URL / JENKINS_USER / JENKINS_API_TOKEN")
@@ -2330,4 +2392,9 @@ if __name__ == "__main__":
     log.info("jenkins-bot starting, state=%s, allowed=%s", STATE_FILE, sorted(ALLOWED))
     resume_all(bolt.client)
     threading.Thread(target=board_ticker, daemon=True).start()
+    # 通知发到 BOT_ALERT_CHANNEL；没配就发到 state 里最近用过的发版频道（频道 ID 不写进公开仓库）
+    _alert_ch = os.environ.get("BOT_ALERT_CHANNEL") or next(
+        iter(sorted(STATE.get("channels", {}).items(),
+                    key=lambda kv: -(kv[1] or {}).get("at", 0))), (None,))[0]
+    logging.getLogger().addHandler(_SocketWatchdog(bolt.client, _alert_ch))
     SocketModeHandler(bolt, os.environ["SLACK_APP_TOKEN"]).start()
