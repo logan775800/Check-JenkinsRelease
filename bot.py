@@ -37,7 +37,12 @@ from datetime import datetime, timedelta, timezone
 import app
 import pages_check
 from slack_bolt import App
-from slack_bolt.adapter.socket_mode import SocketModeHandler
+# 12-17 他定：Socket 客户端换 websocket-client 版（slack_sdk 自带版 12-13/12-17 两次 BrokenPipe 死循环）。
+# BOT_SOCKET_IMPL=builtin 切回旧版（不用重打镜像）。看门狗两种都适用：日志同记在 app.logger、关键词相同。
+if os.environ.get("BOT_SOCKET_IMPL", "websocket_client") == "builtin":
+    from slack_bolt.adapter.socket_mode import SocketModeHandler
+else:
+    from slack_bolt.adapter.socket_mode.websocket_client import SocketModeHandler
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("jenkins-bot")
@@ -2389,7 +2394,8 @@ if __name__ == "__main__":
     if not (J_USER and J_TOKEN and app.JENKINS_URL):
         raise SystemExit("缺 JENKINS_URL / JENKINS_USER / JENKINS_API_TOKEN")
     os.makedirs(os.path.dirname(STATE_FILE), exist_ok=True)
-    log.info("jenkins-bot starting, state=%s, allowed=%s", STATE_FILE, sorted(ALLOWED))
+    log.info("jenkins-bot starting, state=%s, allowed=%s, socket=%s", STATE_FILE, sorted(ALLOWED),
+             SocketModeHandler.__module__)
     resume_all(bolt.client)
     threading.Thread(target=board_ticker, daemon=True).start()
     # 通知发到 BOT_ALERT_CHANNEL；没配就发到 state 里最近用过的发版频道（频道 ID 不写进公开仓库）
