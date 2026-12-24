@@ -150,7 +150,7 @@ python app.py                    # 浏览器开 http://127.0.0.1:8770
 
 组件名到 Jenkins 视图名的映射在 `COMPONENT_VIEW`，别名在 `COMPONENT_ALIAS`。
 
-**11-25 Jenkins 视图改名**：旧视图改为 `Old-LotteryApi` / `Old-AgentWeb` 等 8 个 `Old-*`，Web-Pages 改为 `H5Web`；另有新流程 `Build` + `Fast-*` 视图（job 名 `AR001-LotteryApi`，无国家后缀，参数 `BUILD_NO`）。核对按 job 名匹配、不依赖视图名；Fast job 由 `is_fast_job` 排除，只核对 Old 那套。`-View` 参数要写 Jenkins 上现在的视图名。
+**11-25 Jenkins 视图改名**：旧视图改为 `Old-LotteryApi` / `Old-AgentWeb` 等 8 个 `Old-*`，Web-Pages 改为 `H5Web`；另有新流程 `Build` + `Fast-*` 视图（job 名 `AR001-LotteryApi`，无国家后缀，参数 `BUILD_NO`）。核对按 job 名匹配、不依赖视图名；**12-24 起反过来**：后端只核对 Fast 那套（`keep_job` 排除 Old-*），Fast job 的版本 = `BUILD_NO` 指向的那次 `服务-Build` 编译 Git 实际拉到的分支和 SHA（详情列会写「用 LotteryApi-Build #14（master_V3.13_013）」）。`-View` 参数要写 Jenkins 上现在的视图名。
 
 - Python 3.6+（只用标准库，无第三方依赖）
 - PowerShell 5.1+

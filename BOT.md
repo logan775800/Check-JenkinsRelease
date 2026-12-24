@@ -55,7 +55,12 @@
 - **触发构建一律显式传参**（`buildWithParameters?TAG=…` / `BRANCH_NAME=…`），不用 job 默认值；分支简写（`v3-uat`）先在 Jenkins 历史值里唯一匹配成全名（`feature/v3-uat`），匹配不上或多个就拒发。
 - **核对比 Git 实际拉到的分支**（`lastBuiltRevision`），不比自己传的参数（比参数永远相等）。
 - **按视图发**（`web ar107 [分支]`）：`parse_view_cmd` 只认精确别名；必须在「服务清单」判断**之前**解析——发布单解析会把 `web ar107` 当成一行「web → ar107」把清单改坏。带分支 = 临时用，不改清单、不受过期限制。分支名长得像站点编号（新站分支叫 `ar110`）时，同一个编号第二次出现当分支：`web ar110 ar110`。
-- **只发 Old-* 那套 job（11-25）**：Jenkins 新增 Build + Fast-* 视图（`ARxxx-服务`，无国家后缀，参数 `BUILD_NO`，从 `服务-Build` 拷包部署），旧视图改名 `Old-*`，Web-Pages 改名 `H5Web`。找 job 按 job 名前缀，不看视图名；`app.is_fast_job`（无后缀 **且** 参数含 BUILD_NO）把 Fast job 从计划和核对里排除。显示名 `COMPONENT_VIEW` 用新视图名，`h5web` / `old-xxx` 也能当指令里的视图名。
+- **后端只发 Fast-* 那套（12-24 起，取代 11-25 的「只发 Old」）**：Fast job 名 `ARxxx-服务`（无国家后缀，参数 `BUILD_NO` = `服务-Build` 的构建号，从那次编译拷包部署）。`app.keep_job` 把 Old-* 后端 job（带国家后缀）从计划和核对里排除；H5Web（Pages）和后台 Admin 不变。
+  - 发版：计划里每个 Fast job 写要求的 TAG 和要用的编译：`服务-Build` 已有这个 TAG 的成功编译且包还在（Build 只留最近 10 次的包）→ 直接用；没有 → 机器人编一次（`buildWithParameters?TAG=`，同版本全局只编一次，两站并发也只编 1 次，`_svc_lock` + `_svc_inflight`）。浮动分支（master/uat/feature/…）只复用服务清单记下之后编的，更早的重编。然后把构建号**显式**传给 `BUILD_NO`，不用默认的 lastSuccessfulBuild。
+  - 核对：Fast job 自己不拉代码。机器人从构建日志 `Copied 1 artifact from "X-Build" build number N` 取**实际**拷的那次编译，比它 Git 实际拉到的分支；拷的和传的不一致 → ⚠ 发错包；日志里找不到 → ⚠ 版本没核对成（不当成功）。网页版按 BUILD_NO 参数找那次编译；BUILD_NO 不是数字（有人手点没填）→ 按部署前最后一次成功编译推断并注明。
+  - Jenkins 上「全站发布-真实发布到各个站点」（`BOT_PARENT_JOB`）在跑或排队时，计划带 ⛔，确认被拦（计划保留）；查不到它的状态也拦。
+  - 指令写 `old-xxx` 直接拒绝（不会悄悄发成 Fast）；`fast-xxx` / `xxx` 都认。`rebatejob ar107` 现在要写分支（RebateJob-Build 有 TAG 参数了）。
+  - 测试：`local/t_fast.py`（假 Jenkins，覆盖以上全部 + 重启续跟 wait_build）。
 - **没有分支参数的 job**（RebateJob 全部 78 个，分支写死在流水线里）：要求的分支 = 它上次实际拉的分支才发（POST `/build` 不传参），发完照样按 Git 实际分支核对；不一致就拒发并说明。
 - **中台/非中台不靠猜**：来自站点清单的分组标题；没有就问。标题后面可以带说明（`中台站（34个）   feature/v3-uat …`）。
 - **build_admin 同一版本只打一次**：最近成功构建已是该版本就跳过；否则机器人触发一次（参数 `TAG`），全局锁 + 在途记录防两站并发重复打包；有包后才发本站后台部署 job。

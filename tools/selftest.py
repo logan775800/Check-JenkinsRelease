@@ -630,12 +630,37 @@ check("无后缀老 Pages job（BRANCH_NAME）不误伤", not app.is_fast_job(_p
 check("带后缀但参数 BUILD_NO 也不算（只认两个条件同时满足）",
       not app.is_fast_job(_pj("AR001-LotteryApi-印度-x", "BUILD_NO")))
 check("没参数定义的无后缀 job 不算 Fast", not app.is_fast_job({"name": "AR001-RebateJob"}))
+# 12-24 他定：后端只核对 Fast 那套，Old 排除；版本 = BUILD_NO 指向的那次 <服务>-Build 编译 Git 实际拉的分支
 reset()
 add("AR001-LotteryApi-印度-x", [mkbuild(10, NOW)])
-r15 = run("AR001\nLotteryApi → tag: master_V3.07_008\n")
-j15 = [x["job"] for x in r15["rows"]]
-check("核对里不出现 Fast job", "AR001-LotteryApi" not in j15 and "AR001-LotteryApi-印度-x" in j15, j15)
-check("显示视图名改成 Old-LotteryApi", {x.get("view") for x in r15["rows"]} == {"Old-LotteryApi"}, r15["rows"])
+add("LotteryApi-Build", [mkbuild(12, NOW - 3600, tag="master_V3.07_008", sha="c486e9e6aa"),
+                         mkbuild(11, NOW - 7200, tag="master_V3.07_007", sha="3f908740bb")])
+add("AR001-LotteryApi", [mkbuild(3, NOW, tag="12", param="BUILD_NO", rev=False)])
+add("AR002-LotteryApi", [mkbuild(3, NOW, tag="11", param="BUILD_NO", rev=False)])
+r15 = run("AR001\nAR002\nLotteryApi → tag: master_V3.07_008\n")
+j15 = {x["job"]: x for x in r15["rows"]}
+check("核对只出现 Fast job，Old 排除", set(j15) == {"AR001-LotteryApi", "AR002-LotteryApi"}, list(j15))
+check("显示视图名改成 Fast-LotteryApi", {x.get("view") for x in r15["rows"]} == {"Fast-LotteryApi"}, r15["rows"])
+check("Fast：BUILD_NO=12 → 编译 #12 的分支对 → OK，SHA 取编译那次",
+      j15["AR001-LotteryApi"]["state"] == "OK" and j15["AR001-LotteryApi"]["sha"] == "c486e9e"
+      and "LotteryApi-Build #12" in j15["AR001-LotteryApi"]["detail"], j15["AR001-LotteryApi"])
+check("Fast：BUILD_NO=11 → 编译 #11 是旧 TAG → VER", j15["AR002-LotteryApi"]["state"] == "VER"
+      and j15["AR002-LotteryApi"]["actual"] == "master_V3.07_007", j15["AR002-LotteryApi"])
+reset()
+add("AR001-LotteryApi", [mkbuild(4, NOW, tag="lastSuccessfulBuild", param="BUILD_NO", rev=False)])
+add("AR002-LotteryApi", [mkbuild(4, NOW, tag="99", param="BUILD_NO", rev=False)])
+r16 = run("AR001\nAR002\nLotteryApi → tag: master_V3.07_008\n")
+j16 = {x["job"]: x for x in r16["rows"]}
+check("Fast：BUILD_NO=lastSuccessfulBuild → 按部署前最后一次成功编译推断", j16["AR001-LotteryApi"]["state"] == "OK"
+      and "推断" in j16["AR001-LotteryApi"]["detail"], j16["AR001-LotteryApi"])
+check("Fast：BUILD_NO 指向不存在的编译 → NOVER（不当成功）", j16["AR002-LotteryApi"]["state"] == "NOVER",
+      j16["AR002-LotteryApi"])
+check("Fast AR001-AgentWeb 的组件 = Web", app.component_of("AR001-AgentWeb") == "Web")
+check("Old ARxxx-Web-Agent-… 被排除", not app.keep_job(_pj("AR001-Web-Agent-印度-x", "TAG")))
+check("Pages 照旧保留", app.keep_job(_pj("AR001-Pages-印度-x", "BRANCH_NAME")) and app.keep_job(_pj("AR010-Pages", "BRANCH_NAME")))
+check("Old 后端无后缀但没有 BUILD_NO 的也排除", not app.keep_job(_pj("AR001-RebateJob", "TAG")))
+for n in ("LotteryApi-Build", "AR001-LotteryApi", "AR002-LotteryApi"):
+    JOBS.pop(n, None)
 for w, want in (("h5web", "Pages"), ("H5Web", "Pages"), ("Old-LotteryApi", "LotteryApi"), ("old-agentweb", "Web"),
                 ("Agent_Web", "Web"), ("Web-Pages", "Pages"), ("Old-RebateJob", "RebateJob")):
     c, _ = app.parse_components("%s → 分支: master_V3.07_008" % w)

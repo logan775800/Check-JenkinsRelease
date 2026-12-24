@@ -121,6 +121,10 @@ COMPONENT_ALIAS = {
     "oldlotteryapi": "LotteryApi", "oldwebintranetapi": "WebIntranetApi", "oldwebextendapi": "WebExtendApi",
     "oldagentapi": "AgentApi", "oldagentweb": "Web", "oldthirdapi": "ThirdApi", "oldthirdjob": "ThirdJob",
     "oldrebatejob": "RebateJob",
+    # 12-24 后端改发 Fast-* 视图：照新视图名打也认
+    "fastlotteryapi": "LotteryApi", "fastwebintranetapi": "WebIntranetApi", "fastwebextendapi": "WebExtendApi",
+    "fastagentapi": "AgentApi", "fastagentweb": "Web", "fastthirdapi": "ThirdApi", "fastthirdjob": "ThirdJob",
+    "fastrebatejob": "RebateJob",
 }
 
 
@@ -134,11 +138,19 @@ def canon(s):
 # 11-25：Jenkins 视图改名（旧视图 → Old-*，Web-Pages → H5Web），显示名跟着改，方便去 Jenkins 对照。
 # 只用于显示；找 job 靠 site_of/component_of 按 job 名匹配，不依赖视图名。
 COMPONENT_VIEW = {
-    "Pages": "H5Web", "LotteryApi": "Old-LotteryApi", "AgentApi": "Old-AgentApi",
-    "Web": "Old-AgentWeb", "WebExtendApi": "Old-WebExtendApi",
-    "WebIntranetApi": "Old-WebIntranetApi", "ThirdApi": "Old-ThirdApi", "ThirdJob": "Old-ThirdJob",
-    "RebateJob": "Old-RebateJob",
+    "Pages": "H5Web", "LotteryApi": "Fast-LotteryApi", "AgentApi": "Fast-AgentApi",
+    "Web": "Fast-AgentWeb", "WebExtendApi": "Fast-WebExtendApi",
+    "WebIntranetApi": "Fast-WebIntranetApi", "ThirdApi": "Fast-ThirdApi", "ThirdJob": "Fast-ThirdJob",
+    "RebateJob": "Fast-RebateJob",
 }
+# 12-24 他定：后端 8 个服务只发/只核对新那套（Build + Fast-*），Old-* 不发不核对。
+# Fast job 名 = ARxxx-<后缀>（无国家段），参数 BUILD_NO = <后缀>-Build 的构建号；版本（TAG/SHA）只在 Build 那次构建上。
+FAST_COMP = {"LotteryApi": "LotteryApi", "WebIntranetApi": "WebIntranetApi", "WebExtendApi": "WebExtendApi",
+             "ThirdApi": "ThirdApi", "ThirdJob": "ThirdJob", "AgentApi": "AgentApi", "AgentWeb": "Web",
+             "RebateJob": "RebateJob"}
+BUILD_JOB_OF = {comp: suffix + "-Build" for suffix, comp in FAST_COMP.items()}   # 组件 -> 编译 job
+BACKEND_COMPS = set(FAST_COMP.values())
+FAST_PARAM = "BUILD_NO"
 # 改名前记下的在途/历史记录里 Pages 还叫 Web-Pages，判断「是不是 Pages」两个都认
 PAGES_VIEWS = {"Web-Pages", COMPONENT_VIEW["Pages"]}
 # 发布单里会出现、但不在这套 AR 命名的 Jenkins 上的组件
@@ -226,7 +238,7 @@ def fetch_job_names(user, token_, force=False):
             return hit["jobs"]
         data = jenkins_get("/api/json" + _q("jobs[name,url,property[parameterDefinitions[name]]]"),
                            user, token_, timeout=120)
-        jobs = [j for j in (data.get("jobs", []) or []) if not is_fast_job(j)]
+        jobs = [j for j in (data.get("jobs", []) or []) if keep_job(j)]
         with _cache_lock:
             b["names"] = {"ts": time.time(), "jobs": jobs}
         return jobs
@@ -495,22 +507,50 @@ def site_of(job_name):
 
 def is_fast_job(job):
     """11-17 起 Jenkins 新流程的 Fast-* 视图 job（AR001-LotteryApi：没有国家后缀，参数 BUILD_NO，从 XXX-Build 拷包部署）。
-    机器人和核对目前只管 Old-* 那套（带国家后缀、传 TAG），Fast job 一律排除，否则同一站同一服务会出两条。
-    两个条件都要满足：只看名字会误伤就叫 AR001-Pages 这种无后缀的老 job。"""
-    if not re.match(r"^AR\d+-[A-Za-z]+$", job.get("name") or ""):
+    两个条件都要满足：只看名字会误伤就叫 AR001-Pages 这种无后缀的老 job。job 要带 property[parameterDefinitions[name]]。"""
+    m = re.match(r"^AR\d+-([A-Za-z]+)$", job.get("name") or "")
+    if not m or m.group(1) not in FAST_COMP:
         return False
     for p in job.get("property") or []:
         for d in (p or {}).get("parameterDefinitions") or []:
-            if d.get("name") == "BUILD_NO":
+            if d.get("name") == FAST_PARAM:
                 return True
     return False
+
+
+def keep_job(job):
+    """12-24 他定：后端服务只认 Fast job，Old-* 那套（带国家后缀，如 AR001-LotteryApi-印度-82Bet）排除，
+    否则同站同服务出两条、机器人会发到没人用的 Old job。前端 Pages（H5Web）等其它 job 照旧保留。"""
+    name = job.get("name") or ""
+    if component_of(name) not in BACKEND_COMPS:
+        return True
+    return is_fast_job(job)
 
 
 def component_of(job_name):
     # 尾部的 - 要可选：少数 job 就叫 AR001-Pages，没有国家/站点段。
     # 写死成必须有 - 的话，这类 job 建不进索引，会被判成「该站点没有这个任务」。
+    m = re.match(r"^AR\d+-([A-Za-z]+)$", job_name)
+    if m and m.group(1) in FAST_COMP:
+        return FAST_COMP[m.group(1)]          # Fast job：AR001-AgentWeb 的组件是 Web（和 Old 的 ARxxx-Web-Agent-… 同一个）
     m = re.match(r"^AR\d+-([^-]+)(?:-|$)", job_name)
     return m.group(1) if m else ""
+
+
+def build_ref(bhist, bno, ts=None):
+    """Fast 部署用的是哪次编译：bhist = Build job 的 read_build 列表（新→旧），bno = 部署时传的 BUILD_NO。
+    BUILD_NO 是数字 → 找那次；是 lastSuccessfulBuild/空（有人手点没填）→ 按部署时刻往前最后一次成功编译推断。
+    返回 (编译那次的 read_build 或 None, 说明)。"""
+    s = str(bno or "").strip()
+    if s.isdigit():
+        hit = next((x for x in bhist if str(x["num"]) == s), None)
+        return hit, "" if hit else "BUILD_NO=%s 那次编译不在最近 %d 次记录里" % (s, MAX_BUILDS_PER_JOB)
+    if ts is None:
+        return None, "BUILD_NO=%s 不是构建号" % (s or "空")
+    for x in bhist:
+        if x["result"] == "SUCCESS" and x["ts"] <= ts:
+            return x, "BUILD_NO=%s，按部署前最后一次成功编译推断" % (s or "空")
+    return None, "BUILD_NO=%s，部署前找不到成功的编译" % (s or "空")
 
 
 def presplit(text):
@@ -838,10 +878,14 @@ def read_build(b):
             params.extend(a["parameters"])
     # 参数名不统一：Api/Job/Web 类叫 TAG，Pages 类叫 BRANCH_NAME，
     # 后台那套（Sit-Admin）叫 BRANCH。三个都试。
-    want = ""
+    want, bno = "", ""
     for p in params:
         if p.get("name") in ("TAG", "BRANCH_NAME", "BRANCH"):
             want = p.get("value") or ""
+            break
+    for p in params:
+        if p.get("name") == FAST_PARAM:          # Fast 部署 job：用的是 <服务>-Build 的第几次编译
+            bno = str(p.get("value") if p.get("value") is not None else "")
             break
     got, sha = "", ""
     for a in acts:
@@ -867,6 +911,7 @@ def read_build(b):
         "got": normalize_ref(got),
         "sha": sha,
         "who": who,
+        "bno": bno,
         "params": "; ".join(f"{p.get('name')}={p.get('value')}" for p in params),
         "url": b.get("url") or "",
     }
@@ -979,8 +1024,13 @@ def run_check(text, date_str, days, exclude, all_sites, force, user, token_):
                      "%s：%s%s" % (len(lst), "（勾了「核对全部站点」时常见）" if all_sites else "",
                                    ", ".join(lst[:12]), "…" if len(lst) > 12 else ""))
 
-    builds_map, fetch_warns = fetch_builds(sorted(wanted), user, token_, force=force)
+    # Fast 部署 job 自己不拉代码，版本在 <服务>-Build 那次编译上 → 把用到的 Build job 历史一起拉回来
+    fast_comps = sorted({c["name"] for c, s, matched in plan for j in matched if is_fast_job(j)})
+    build_jobs = [BUILD_JOB_OF[cp] for cp in fast_comps if cp in BUILD_JOB_OF]
+    builds_map, fetch_warns = fetch_builds(sorted(wanted | set(build_jobs)), user, token_, force=force)
     warns.extend(fetch_warns)
+    bhist = {bj: sorted((builds_map.get(bj) or {}).get("builds") or [], key=lambda x: x["ts"], reverse=True)
+             for bj in build_jobs}
 
     rows, truncated = [], set()
     for c, s, matched in plan:
@@ -1012,6 +1062,18 @@ def run_check(text, date_str, days, exclude, all_sites, force, user, token_):
                 continue
             b = inwin[0]  # 窗口内最后一次构建为准
             actual = b["want"] or b["got"]
+            fast_note = ""
+            if is_fast_job(j):
+                # 版本 = 它用的那次编译拉到的分支（got 优先：参数是人填的，Git 实际拉的才算数）
+                bj = BUILD_JOB_OF[c["name"]]
+                art, why = build_ref(bhist.get(bj) or [], b.get("bno"), b["ts"])
+                if art:
+                    actual = art["got"] or art["want"]
+                    b = dict(b, sha=art["sha"])
+                    fast_note = "  用 %s #%s（%s%s）" % (bj, art["num"], actual or "?", ("，" + why) if why else "")
+                else:
+                    actual = ""
+                    fast_note = "  %s：%s" % (bj, why)
             if b["result"] == "BUILDING":
                 st, detail = "RUN", f"#{b['num']} 正在构建中"
             elif b["result"] != "SUCCESS":
@@ -1024,6 +1086,8 @@ def run_check(text, date_str, days, exclude, all_sites, force, user, token_):
                 st, detail = "VER", f"#{b['num']} 期望 {c['expect']}，实际 {actual}"
             else:
                 st, detail = "OK", f"#{b['num']} {b['time']}  {b['sha']}  by {b['who']}"
+            if fast_note and st in ("OK", "VER", "NOVER"):
+                detail += fast_note
             rows.append(dict(base, state=st, detail=detail, num=b["num"], result=b["result"],
                              time=b["time"], ts=b["ts"], sha=b["sha"], who=b["who"], actual=actual,
                              dur=b["dur"], url=b["url"]))
