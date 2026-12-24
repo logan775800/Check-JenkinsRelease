@@ -65,7 +65,16 @@
     - 全程 `_parent_lock`：同一时刻机器人只跑一轮父 job，多站按顺序。机器人自己触发的父 job 构建号/队列号在 `_parent_mine(_q)`，确认拦截只拦别人的。
     - 重启：已 `parent_pre` 的只认领（按队列号 → 按「确认后、同 DEPLOY、DRY_RUN=false」的构建找），找不到如实报「没有补发」；没到真发那步的整轮重来（DRY_RUN 不发布，重来无害）。
     - 重发：走父 job 的 target 重发 = 再走一轮父 job（只勾失败的服务），不直接点 Fast job。
-    - H5Web 这次没改，仍由机器人直接触发 Pages job。
+    - （12-24 第二版）H5Web 也走父 job（`psvc=H5Web`，`H5_BRANCH`=计划里的分支）。
+- **批量 = 一轮父 job（12-24 他定：验证站要拦、ON_FAIL 用停止、取消站数上限、`all` 指令、多站写法保留）**
+  - 依据（父 job 最近 21 次真发）：团队每次先单站验证再批量（#62→#63、#47→#48、#64→#65、#70→#73），一轮发全部（#61 59 站 56 分钟、#49 74 站 76 分钟）；ON_FAIL 20 次「停止」；主 Jenkins 只有 Built-In 2 个执行器（CONCURRENCY=5 实际同时 2 个），admin-jenkins 5 个。
+  - 指令：`@jenkins-bot all` = 站点清单里还没发这次版本的站（`deployed_map` 按父 job「已发完的站」+ DEPLOY + 构建描述版本判断）；`@jenkins-bot ar001 ar002 …` 不限站数，≤`MAX_PLAN_SITES`(10) 逐站计划 + 全部确认，超过出一条汇总计划（`bulk_plan`，确认按钮 `confirm_round`）。
+  - 验证站闸门 `unverified()`：每个后端/Admin 服务要用的那次编译号在父 job 真发里至少一个站发完过；H5Web 服务清单时刻之后至少一个站发完过（团队验证站常是非中台 uat、批量是中台 v3-uat，不要求同分支）。没过：不给批量按钮、`start_round` 拦；单站放行但同时只许一个站在发（`_start_plan`）。
+  - 一轮：`start_round` → `round_new` 建一轮 → 各站 `run_release` 走到 wait_parent 时 `round_submit` 交进来，人齐（或 `ROUND_GATHER` 120 秒）`parent_round` 一起跑；`_subrounds` 按 H5 分支 + 后端版本分轮（不发 H5 的并进后端版本相同的那轮）。DRY 用 `verify_dry_multi` 分全局问题（整轮不发）和个别站问题（剔掉、其余重 DRY，最多 3 次）。认领后持锁到父 job 结束；没认领到的分「队列停在 X、没轮到」和「没发它」。
+  - 参数一律明确传 `PARENT_PARAMS`（环境变量 BOT_PARENT_CONCURRENCY / _ADMIN_CONCURRENCY / _H5_CONCURRENCY / _ON_FAIL 可改）。超时按站数：`PARENT_TIMEOUT + PARENT_PER_SITE(3 分钟)×站数`；主循环在等父 job 时一直留一个 RUN_TIMEOUT。
+  - 汇总计划的批量是 quiet：各站不发计划/结论/单个报错，批量汇总列每个失败站原因 + 「重发失败的（N 个站）」（`retry_batch`，合成一轮重发）；汇总消息按父 job 描述「已发完的站」原地刷新。
+  - 一轮几十站同时开始时 `jenkins_index(max_age=20)` 复用索引，别串行拉几十遍。
+  - 测试：`local/t_round.py`（39 项）；真 Jenkins：只读出 `all` 汇总计划（76 站跳过已发 #14 的 4 站 → 72）、DRY_RUN #75（72 站 + 3 站 H5，只打印）解析正确并自动认出 AR109 已停用会跳过。
   - 核对：Fast job 自己不拉代码。机器人从构建日志 `Copied 1 artifact from "X-Build" build number N` 取**实际**拷的那次编译，比它 Git 实际拉到的分支；拷的和传的不一致 → ⚠ 发错包；日志里找不到 → ⚠ 版本没核对成（不当成功）。网页版按 BUILD_NO 参数找那次编译；BUILD_NO 不是数字（有人手点没填）→ 按部署前最后一次成功编译推断并注明。
   - Jenkins 上「全站发布-真实发布到各个站点」（`BOT_PARENT_JOB`）在跑或排队时，计划带 ⛔，确认被拦（计划保留）；查不到它的状态也拦。
   - 指令写 `old-xxx` 直接拒绝（不会悄悄发成 Fast）；`fast-xxx` / `xxx` 都认。`rebatejob ar107` 现在要写分支（RebateJob-Build 有 TAG 参数了）。
