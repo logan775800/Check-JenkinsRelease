@@ -13,8 +13,9 @@ jenkins-bot：在 Slack 里按站点发布 Jenkins 服务。
 只有 BOT_ALLOWED_USERS 里的人点「确认发布」才有效，别人点只会收到一条仅自己可见的提示。
 
 后台 Admin：build_admin 同一版本只打一次（没打过机器人打一次），有包后才发本站后台部署 job。
-后端 8 个服务（12-24 起）：只发 Fast-* 那套 —— <服务>-Build 编 TAG（同版本只编一次），构建号显式传给 Fast job 的 BUILD_NO；
-Old-* 那套不发不核对。Jenkins 上「全站发布」父 job 在跑时不让确认。
+后端 8 个服务 + 后台 Admin（12-24 起）：走 Jenkins「全站发布」父 job —— 保证 <服务>-Build 最近一次成功 = 发布单 TAG（不是就编），
+父 job 先 DRY_RUN 打印、和计划比对，对上了才真发；从父 job 日志认领下游构建跟踪核对。Old-* 那套不发不核对。
+别人在用父 job 时不让确认；H5Web 仍由机器人直接发。
 
 解析发布单、站点/组件识别、分支简写比对全部复用 app.py，两边口径一致。
 跑在 Socket Mode：机器人主动连 Slack，服务器不需要开端口、不需要公网回调地址。
@@ -603,10 +604,11 @@ def ensure_admin_build(expect, deadline, on_progress):
     return True, "%s #%s 打包 `%s` 成功" % (job, b["num"], exp)
 
 
-# ---------------------------------------------------------------- 新那套：<服务>-Build 同一版本只编一次（12-24）
-# 后端 Fast job 只拷包部署，版本在 <服务>-Build（参数 TAG）。机器人先保证有一次「这个版本」的成功编译、包还在，
-# 再把那次的构建号显式传给 Fast job 的 BUILD_NO —— 不用默认的 lastSuccessfulBuild（发版中途有人编了别的 TAG 就会拿错包）。
-# 浮动分支（master/uat/feature/xxx）同名不代表同代码：只复用 since（服务清单记下的时刻）之后编的，否则重编。
+# ---------------------------------------------------------------- 新那套：<服务>-Build + 「全站发布」父 job（12-24）
+# 他们的流程（12-24 他讲的）：先在 <服务>-Build 填 TAG 编译 → 到「全站发布」父 job 勾 站点:服务，先 DRY_RUN 打印核对 → 再真实发布。
+# 父 job 开始时取各 <服务>-Build 的**最近一次成功**编译（不认 TAG），所以机器人要保证「最近一次成功」就是发布单的版本：
+#   最近一次成功已是这个 TAG（且包还在、没在编别的）→ 直接用；否则编一次（同版本全局只编一次）。
+# 浮动分支（master/uat/feature/xxx）同名不代表同代码：最近一次成功早于 since（服务清单记下的时刻）就重编。
 _svc_lock = threading.Lock()
 _svc_inflight = {}          # (编译job, 版本) -> {"queue": 队列路径, "num": 构建号}
 
@@ -616,75 +618,86 @@ def is_tag(v):
 
 
 def svc_build_status(bj, expect, since, force=False):
-    """返回 (状态, 说明, 构建号)。状态：ready 有可用的包 / wait 正在编这个版本 / build 要编一次 / error 读不到。"""
+    """返回 (状态, 说明, 构建号)。状态：ready 最近一次成功就是它 / wait 正在编（这个版本或别的版本，编完再看）/
+    build 要编一次 / error 读不到。"""
     exp = app.normalize_ref(expect)
     try:
         hist = build_history(bj, force=force)
     except Exception as e:
         return "error", "读不到 %s：%s" % (bj, str(getattr(e, "reason", e))[:120]), None
     for x in hist:
-        if x["result"] == "BUILDING" and app.ref_matches(x["want"], exp):
-            return "wait", "%s #%s 正在编译 `%s`" % (bj, x["num"], exp), x["num"]
+        if x["result"] == "BUILDING":
+            if app.ref_matches(x["want"], exp):
+                return "wait", "%s #%s 正在编译 `%s`" % (bj, x["num"], exp), x["num"]
+            # 别的版本在编：编完它就成了「最近一次成功」，父 job 会拿它 → 等它编完再判断
+            return "wait", "%s #%s 正在编译别的版本 `%s`，等它编完再看" % (bj, x["num"], x["want"] or "?"), x["num"]
     inf = _svc_inflight.get((bj, exp))
     if inf:
         return "wait", "%s 已排队编译 `%s`" % (bj, exp), inf.get("num")
-    gone = None
-    for x in hist:                                  # 新→旧，取最新一次能用的
-        ver = x["got"] or x["want"]
-        if x["result"] != "SUCCESS" or not app.ref_matches(ver, exp):
-            continue
-        if not x.get("arts"):
-            gone = gone or x                        # Build 只留最近 10 次的包，老的拷不到
-            continue
-        if not is_tag(exp) and x["ts"] < since:
-            return "build", ("%s #%s（%s）是 `%s`，但浮动分支在那之后可能有新提交，要重编一次" % (
-                bj, x["num"], fmt_ts(x["ts"]), ver)), None
-        return "ready", "%s #%s（%s，%s）已是 `%s`，不用再编" % (bj, x["num"], fmt_ts(x["ts"]), x["sha"], ver), x["num"]
-    if gone:
-        return "build", "%s #%s 编过 `%s`，但包已被清（只留最近 10 次的包），要重编一次" % (bj, gone["num"], exp), None
     last = next((x for x in hist if x["result"] == "SUCCESS"), None)
-    return "build", ("%s 最近成功 #%s 是 `%s`，要先编一次 `%s`" % (bj, last["num"], last["got"] or last["want"], exp)
-                     if last else "%s 没有可用的包，要先编一次 `%s`" % (bj, exp)), None
+    if not last:
+        return "build", "%s 还没有成功的编译，要先编一次 `%s`" % (bj, exp), None
+    ver = last["got"] or last["want"]
+    if not app.ref_matches(ver, exp):
+        return "build", "%s 最近成功 #%s 是 `%s`，要先编一次 `%s`（父 job 只取最近一次成功）" % (
+            bj, last["num"], ver or "?", exp), None
+    if not last.get("arts"):
+        return "build", "%s #%s 是 `%s` 但包已被清，要重编一次" % (bj, last["num"], exp), None
+    if not is_tag(exp) and last["ts"] < since:
+        return "build", ("%s #%s（%s）是 `%s`，但浮动分支在那之后可能有新提交，要重编一次" % (
+            bj, last["num"], fmt_ts(last["ts"]), ver)), None
+    return "ready", "%s #%s（%s，%s）已是 `%s`，不用再编" % (bj, last["num"], fmt_ts(last["ts"]), last["sha"], ver), \
+        last["num"]
 
 
 def ensure_svc_build(bj, expect, since, deadline, on_progress):
-    """保证 bj 有一次 expect 版本的成功编译（同版本全局只触发一次）。返回 (ok, 说明, 构建号)。"""
+    """保证 bj 的「最近一次成功」就是 expect 版本（同版本全局只触发一次；别的版本在编就先等它）。返回 (ok, 说明, 构建号)。"""
     exp = app.normalize_ref(expect)
-    with _svc_lock:
-        st, note, num = svc_build_status(bj, exp, since, force=True)
-        if st == "ready":
-            return True, note, num
-        if st == "error":
-            return False, note, None
-        queue = None
-        if st == "build":
-            loc = jpost(AR, "/job/%s/buildWithParameters?TAG=%s" % (q(bj), q(exp)))
-            queue = urllib.parse.urlparse(loc).path if loc else ""
-            if not queue:
-                return False, "触发了 %s 但 Jenkins 没返回队列地址，请去页面确认" % bj, None
-            _svc_inflight[(bj, exp)] = {"queue": queue, "num": None}
-            log.info("triggered %s TAG=%s -> %s", bj, exp, loc)
-            rlog(event="trigger", site="", job=bj, param="TAG", value=exp, queue=queue)
-            note = "已触发 %s 编译 `%s`" % (bj, exp)
-        else:
-            queue = (_svc_inflight.get((bj, exp)) or {}).get("queue")
-    on_progress(note)
-    try:
-        def prog(n):
-            if (bj, exp) in _svc_inflight:
-                _svc_inflight[(bj, exp)]["num"] = n
-            on_progress("%s #%s 正在编译 `%s`" % (bj, n, exp))
-        b, why = _wait_build(AR, bj, queue=queue, num=num, deadline=deadline, on_progress=prog)
-    finally:
+    built = None                                  # 这一轮机器人自己触发的那次
+    for _ in range(6):                            # 正常 1 到 2 轮；防止有人一直在编别的版本时死循环
         with _svc_lock:
-            _svc_inflight.pop((bj, exp), None)
-    if not b:
-        return False, "%s 编译 `%s` %s" % (bj, exp, why), None
-    if b["result"] != "SUCCESS":
-        return False, "%s #%s 编译 `%s` 失败（%s）" % (bj, b["num"], exp, b["result"]), None
-    if b["got"] and not app.ref_matches(b["got"], exp):
-        return False, "%s #%s 编译成功但 Git 实际拉到 `%s`，不是 `%s`，不发" % (bj, b["num"], b["got"], exp), None
-    return True, "%s #%s 编译 `%s` 成功" % (bj, b["num"], exp), b["num"]
+            st, note, num = svc_build_status(bj, exp, since, force=True)
+            if st == "ready":
+                return True, note, num
+            if st == "error":
+                return False, note, None
+            if st == "build" and built is not None:
+                # 自己刚编成功、再看却不是它（被别人后编的版本顶掉了）：不再编第二次，交给人
+                return False, "%s 刚编好 #%s，但最近一次成功又变了：%s" % (bj, built, note), None
+            queue = None
+            if st == "build":
+                loc = jpost(AR, "/job/%s/buildWithParameters?TAG=%s" % (q(bj), q(exp)))
+                queue = urllib.parse.urlparse(loc).path if loc else ""
+                if not queue:
+                    return False, "触发了 %s 但 Jenkins 没返回队列地址，请去页面确认" % bj, None
+                _svc_inflight[(bj, exp)] = {"queue": queue, "num": None}
+                log.info("triggered %s TAG=%s -> %s", bj, exp, loc)
+                rlog(event="trigger", site="", job=bj, param="TAG", value=exp, queue=queue)
+                note = "已触发 %s 编译 `%s`" % (bj, exp)
+            elif num is None:
+                queue = (_svc_inflight.get((bj, exp)) or {}).get("queue")
+        on_progress(note)
+        mine = st == "build"
+        try:
+            def prog(n):
+                if (bj, exp) in _svc_inflight:
+                    _svc_inflight[(bj, exp)]["num"] = n
+                on_progress("%s #%s 正在编译 `%s`" % (bj, n, exp))
+            b, why = _wait_build(AR, bj, queue=queue, num=num, deadline=deadline, on_progress=prog)
+        finally:
+            if mine:
+                with _svc_lock:
+                    _svc_inflight.pop((bj, exp), None)
+        if not b:
+            return False, "%s 编译 %s" % (bj, why), None
+        if mine:
+            if b["result"] != "SUCCESS":
+                return False, "%s #%s 编译 `%s` 失败（%s）" % (bj, b["num"], exp, b["result"]), None
+            if b["got"] and not app.ref_matches(b["got"], exp):
+                return False, "%s #%s 编译成功但 Git 实际拉到 `%s`，不是 `%s`，不发" % (bj, b["num"], b["got"], exp), None
+            built = b["num"]
+        # 等完了（自己编的或别人在编的）→ 回到上面重新判断「最近一次成功」
+    return False, "%s 一直有别的编译在跑，等不到 `%s` 成为最近一次成功，请人工看" % (bj, exp), None
 
 
 _COPIED = re.compile(r'Copied \d+ artifacts? from "([^"]+)" build number (\d+)')
@@ -718,27 +731,161 @@ def fast_fill(t):
 PARENT_JOB = os.environ.get("BOT_PARENT_JOB", "全站发布-真实发布到各个站点")
 
 
+_parent_lock = threading.Lock()   # 机器人一次只跑一轮父 job（DRY_RUN→真发→跑完）：两站之间不会互相改「最近一次成功」
+_parent_mine = set()             # 机器人自己触发的父 job 构建号（别把自己当成「别人在跑」）
+_parent_mine_q = set()           # 机器人自己触发、还在排队的队列号
+PARENT_SVC_OF = {comp: suffix for suffix, comp in app.FAST_COMP.items()}   # 组件 -> 父 job DEPLOY 里的服务名
+PARENT_TIMEOUT = 60 * 60          # 一轮父 job（含排队等别人）最长等多久
+_VER_LINE = re.compile(r"^(\w+): #(\d+)(?:（TAG ([^）]*)）)?\s*$")
+
+
 def parent_busy():
-    """Jenkins 上「全站发布」父 job 在跑或在排队 → 返回说明；空闲返回 None；查不到也返回说明（宁可多拦一次）。
-    12-24 他定：父 job 在跑就拦，两边同时发同一批 Fast job 会互相跳过/叠着发。"""
+    """Jenkins 上「全站发布」父 job **被别人**占用（在跑或排队）→ 返回说明；空闲或只有机器人自己的 → None；
+    查不到也返回说明（宁可多拦一次）。12-24 他定：父 job 在跑就拦。"""
     if not PARENT_JOB:
         return None
     try:
         d = jget(AR, "/job/%s/api/json" % q(PARENT_JOB) + app._q(
             "inQueue,lastBuild[number,building,timestamp,actions[causes[userName]]]"))
+        lb = d.get("lastBuild") or {}
+        foreign_q = False
+        if d.get("inQueue"):
+            qd = jget(AR, "/queue/api/json" + app._q("items[id,task[name]]"))
+            foreign_q = any((it.get("task") or {}).get("name") == PARENT_JOB and it.get("id") not in _parent_mine_q
+                            for it in qd.get("items") or [])
     except Exception as e:
         return "查不到「%s」现在有没有在跑（%s），先别发；确认它没在跑后再点" % (
             PARENT_JOB, str(getattr(e, "reason", e))[:100])
-    lb = d.get("lastBuild") or {}
-    if lb.get("building") or d.get("inQueue"):
+    if (lb.get("building") and lb.get("number") not in _parent_mine) or foreign_q:
         who = ""
         for a in lb.get("actions") or []:
             for c in (a or {}).get("causes") or []:
                 who = who or c.get("userName") or ""
-        return "Jenkins 上「%s」%s（%s%s 开始），等它结束再点确认（计划 15 分钟内有效）" % (
-            PARENT_JOB, "#%s 正在跑" % lb.get("number") if lb.get("building") else "在排队",
-            ("%s " % who) if who else "", fmt_ts((lb.get("timestamp") or 0) / 1000.0))
+        if lb.get("building") and lb.get("number") not in _parent_mine:
+            return "Jenkins 上「%s」#%s 正在跑（%s%s 开始），等它结束再点确认（计划 15 分钟内有效）" % (
+                PARENT_JOB, lb.get("number"), ("%s " % who) if who else "", fmt_ts((lb.get("timestamp") or 0) / 1000.0))
+        return "Jenkins 上「%s」有别人的构建在排队，等它跑完再点确认（计划 15 分钟内有效）" % PARENT_JOB
     return None
+
+
+def parent_trigger(deploy, dry):
+    """触发父 job。返回队列路径。DRY_RUN 只有明确传 false 才真发（父 job 脚本：params.DRY_RUN != false）。"""
+    loc = jpost(AR, "/job/%s/buildWithParameters?DEPLOY=%s&DRY_RUN=%s" % (
+        q(PARENT_JOB), q(deploy), "true" if dry else "false"))
+    queue = urllib.parse.urlparse(loc).path if loc else ""
+    m = re.search(r"/queue/item/(\d+)", queue)
+    if m:
+        _parent_mine_q.add(int(m.group(1)))
+    log.info("triggered %s DEPLOY=%s DRY_RUN=%s -> %s", PARENT_JOB, deploy, dry, loc)
+    return queue
+
+
+def parent_build(num):
+    """父 job 某次构建：结果、描述、日志（去掉 [Pipeline] 行）。"""
+    b = jget(AR, "/job/%s/%s/api/json" % (q(PARENT_JOB), num) + app._q(
+        "number,result,building,timestamp,url,description"))
+    return b
+
+
+def _parent_url(num):
+    return "%s/job/%s/%s/" % ((app.JENKINS_URL or "").rstrip("/"), q(PARENT_JOB), num)
+
+
+def parent_console(num):
+    return [ln for ln in console_text(AR, PARENT_JOB, num).splitlines()
+            if ln.strip() and not ln.startswith("[Pipeline]")]
+
+
+def verify_dry(desc, lines, site, want):
+    """DRY_RUN 打印和期望比对。want = {父 job 服务名: (版本, 构建号)}。返回问题列表（空 = 对上了）。"""
+    got = {}
+    for ln in (desc or "").splitlines():
+        m = _VER_LINE.match(ln.strip())
+        if m:
+            got[m.group(1)] = (m.group(3) or "", m.group(2))
+    bad = []
+    for svc, (ver, no) in want.items():
+        g = got.get(svc)
+        if not g:
+            bad.append("打印里没有 %s" % svc)
+            continue
+        if str(no) and str(g[1]) != str(no):
+            bad.append("%s 父 job 要用 #%s，机器人核对的是 #%s" % (svc, g[1], no))
+        if ver and g[0] and not app.ref_matches(g[0], ver):
+            bad.append("%s 父 job 用的是 `%s`，发布单要求 `%s`" % (svc, g[0], ver))
+    if not re.search(r"站点列表: [^\n]*\b%s\b" % site, desc or ""):
+        bad.append("打印的站点列表里没有 %s" % site)
+    for ln in lines:
+        t = _TS.sub("", ln).strip()
+        if t.startswith("⚠") or "认不出的勾选" in t or (site in t and "跳过" in t):
+            bad.append(t[:200])
+    return bad
+
+
+def dry_printout(desc, lines):
+    """贴到线程里的 DRY_RUN 打印：描述 + 计划那几行（和他们手点时看的一样）。"""
+    keep, on = [], False
+    for ln in lines:
+        t = _TS.sub("", ln).rstrip()
+        if t.startswith("==") or on:
+            on = True
+            if t.startswith("这次是 DRY_RUN") or t.startswith("Finished"):
+                break
+            keep.append(t)
+    return "\n".join([(desc or "").strip()] + keep)[:2800]
+
+
+_STARTED = re.compile(r"^Starting building: (\S+) #(\d+)")          # Pipeline build 步骤：下游 Fast job
+_ADMIN_STARTED = re.compile(r"admin-jenkins：(\S+) #(\d+)")         # 父 job 远程触发 admin-jenkins 时打的行
+
+
+def parent_claims(lines):
+    """父 job 日志里它实际触发了哪些下游构建：{(which, job): 构建号}。"""
+    got = {}
+    for ln in lines:
+        t = _TS.sub("", ln).strip()
+        m = _STARTED.match(t)
+        if m:
+            got[(AR, m.group(1))] = int(m.group(2))
+            continue
+        m = _ADMIN_STARTED.search(t)
+        if m:
+            got[(ADMIN, m.group(1))] = int(m.group(2))
+    return got
+
+
+def parent_find_after(deploy, since, dry):
+    """since 之后、参数是 DEPLOY=deploy 且 DRY_RUN=dry 的父 job 构建号（重启后找回「已触发没记下」的那次）。"""
+    d = jget(AR, "/job/%s/api/json" % q(PARENT_JOB) + app._q(
+        "builds[number,timestamp,actions[parameters[name,value]]]{0,10}"))
+    for b in d.get("builds") or []:
+        if (b.get("timestamp") or 0) / 1000.0 < since - 5:
+            continue
+        ps = {}
+        for a in b.get("actions") or []:
+            for x in (a or {}).get("parameters") or []:
+                ps[x.get("name")] = x.get("value")
+        if ps.get("DEPLOY") == deploy and (ps.get("DRY_RUN") is not False) == dry:
+            return b["number"]
+    return None
+
+
+def parent_wait_num(queue, deadline):
+    """等父 job 的队列项拿到构建号。返回 (构建号, 原因)。"""
+    while time.time() < deadline:
+        try:
+            qi = jget(AR, queue.rstrip("/") + "/api/json" + app._q("cancelled,executable[number]"))
+            if qi.get("cancelled"):
+                return None, "在队列里被取消"
+            if qi.get("executable"):
+                return qi["executable"]["number"], ""
+        except urllib.error.HTTPError as e:
+            if e.code != 404:
+                log.warning("parent queue: %s", e)
+        except Exception as e:
+            log.warning("parent queue: %s", e)
+        time.sleep(POLL_EVERY)
+    return None, "排队超时"
 
 
 def admin_site_jobs(site):
@@ -794,8 +941,9 @@ HELP = """*jenkins-bot 操作用法*  （频道里 @jenkins-bot 加指令；私�
 • 发了 H5Web（Pages）的站自动检查前端：把这次部署的 JS 全部走一遍，有文件缺失/引用没打包进去（打开会黑屏白屏）→ H5Web 判 ❌，给出最后一个正常版本方便回滚；结论里 🌐 前端 那行就是检查结果。这种重发没用，要前端修代码
 
 *五、规则*
-• *后端 8 个服务只发 Fast-xxx 视图* （`AR001-LotteryApi` 这种无国家后缀的 job，12-24 起）：先看 `xxx-Build` 有没有这个 TAG 的包 —— 有就直接用，没有机器人编一次（同一 TAG 只编一次，后面的站共用）；再把那次的构建号 *显式* 传给 BUILD_NO，不用默认的「最近一次成功」。master/uat 这类浮动分支只复用服务清单之后编的包，更早的会重编
-• 发完核对：从日志里看 Fast job *实际拷的* 是哪次编译，比那次编译 Git 实际拉到的分支；拷错包/查不到 → ⚠
+• *后端 8 个服务和后台 Admin 走 Jenkins「全站发布-真实发布到各个站点」父 job* （和大家手点的流程一样，12-24 起）：① 保证 `xxx-Build` / build_admin 的 *最近一次成功* 就是发布单的 TAG（父 job 只认最近一次成功），不是就编一次（同一 TAG 只编一次）；② 勾 `站点:服务` 先跑 *DRY_RUN*，打印贴到线程，和计划逐项比对（构建号、TAG、站点、⚠ 行）；③ 对上了才真实发布，对不上不发并说明哪里不对。master/uat 这类浮动分支只复用服务清单之后编的包，更早的会重编
+• 父 job 是一个一个跑的：同时确认几个站，机器人按顺序一站一轮；别人在用父 job 时会等它跑完
+• 发完核对：从日志里看 Fast job *实际拷的* 是哪次编译，比那次编译 Git 实际拉到的分支；拷错包/查不到 → ⚠；父 job 没发到的服务 → ❌ 并给父 job 链接
 • Old-xxx 视图（带国家后缀，如 `AR001-LotteryApi-印度-82Bet`）机器人不发也不核对；前端还是 *H5Web* 的 job
 • Jenkins 上「全站发布-真实发布到各个站点」在跑或排队时，确认会被拦下（两边同时发会互相打架），等它结束再点
 • 只有授权的人点「确认发布」「重发」才生效；计划 15 分钟内有效，点一次就失效
@@ -1236,9 +1384,9 @@ def build_plan(site, comps, group_hint, jobs, since=None, memo=None):
                     "wait": "⏳ %s，打完再发本站后台" % note,
                     "build": "① %s（只打这一次，后面的站直接用）② 成功后再发本站后台" % note}.get(st, "")
             for n in ajobs:
-                lines.append("• *后台 Admin* `%s`　不传参数\n　　%s" % (n, step))
+                lines.append("• *后台 Admin* `%s`\n　　%s" % (n, step))
                 targets.append({"which": ADMIN, "view": "后台 Admin", "job": n, "pname": "", "value": "",
-                                "admin_ver": app.normalize_ref(c["expect"])})
+                                "admin_ver": app.normalize_ref(c["expect"]), "via_parent": True, "psvc": "Admin"})
             continue
         # 同一站点同组件可能有多个 job（AR013 的 Pages 有两个），全部列出，一个都不能漏
         names = sorted(n for n, j in site_jobs.items() if j["comp"] == c["name"])
@@ -1282,13 +1430,13 @@ def build_plan(site, comps, group_hint, jobs, since=None, memo=None):
                     flags.append("上次 #%s（%s）发的也是它" % (j["num"], fmt_ts(j["ts"])))
                 if j["building"]:
                     flags.append("⏳ 正在构建 #%s，确认时会跳过" % j["num"])
-                step = {"ready": "✓ %s → BUILD_NO=%s" % (bnote, bno),
-                        "wait": "⏳ %s，编完用它的构建号" % bnote,
-                        "build": "① %s（同版本只编这一次，后面的站直接用）② 编好后传它的构建号" % bnote}[st]
+                step = {"ready": "✓ %s" % bnote,
+                        "wait": "⏳ %s" % bnote,
+                        "build": "① %s（同版本只编这一次，后面的站直接用）" % bnote}[st]
                 lines.append("• *%s* `%s`　TAG=`%s`\n　　%s%s" % (
                     view, n, val, step, ("\n　　" + "；".join(flags)) if flags else ""))
                 targets.append({"which": AR, "view": view, "job": n, "pname": app.FAST_PARAM, "value": val,
-                                "fast": bj, "since": since,
+                                "fast": bj, "since": since, "via_parent": True, "psvc": PARENT_SVC_OF[c["name"]],
                                 "last": app.normalize_ref(j["last"]) if j["last"] else None,
                                 "same": bool(j["last"]) and app.ref_matches(j["last"], val)})
                 continue
@@ -1305,6 +1453,10 @@ def build_plan(site, comps, group_hint, jobs, since=None, memo=None):
                             # 11-17 他要「全部确认」汇总里标出分支 + 是否和上次一致
                             "last": app.normalize_ref(j["last"]) if j["last"] else None,
                             "same": bool(j["last"]) and app.ref_matches(j["last"], val)})
+    if any(t.get("via_parent") for t in targets):
+        svcs = [t["psvc"] for t in targets if t.get("via_parent")]
+        lines.append("　_后端和 Admin 走 Jenkins「%s」：勾 %s → 先 DRY_RUN 打印、和上面逐项比对 → 对上了自动真实发布_"
+                     % (PARENT_JOB, "、".join("%s:%s" % (site, x) for x in dict.fromkeys(svcs))))
     head ="*%s %s*" % (site, disp)
     if need_group:
         head += "（%s%s）" % (group or "分组未知", "，" + gsrc if gsrc else "")
@@ -1365,7 +1517,7 @@ def running_status(site):
     r = (STATE.get("running") or {}).get(site)
     if not r:
         return "%s 正在发布中，结束后会在原来的线程里回结论。" % site
-    done = sum(1 for t in r["targets"] if t.get("state") not in ("queued", "running", "wait_admin", "wait_build", "triggering"))
+    done = sum(1 for t in r["targets"] if t.get("state") not in ("queued", "running", "wait_admin", "wait_build", "wait_parent", "triggering"))
     return "\n".join(["*%s %s* 正在发布中（%s 确认，已结束 %d/%d），当前进度：" % (
         site, r.get("disp", ""), fmt_ts(r["started"]), done, len(r["targets"]))] +
         [_line(t) for t in r["targets"]] + ["_结束后会在原来的线程里回结论，不用再 @。_"])
@@ -1759,6 +1911,9 @@ def _line(t):
         return "⏸ *%s* `%s` 等打包：%s" % (t["view"], t["job"], t.get("why") or "检查 build_admin…")
     if st == "wait_build":
         return "⏸ *%s* `%s` 等编译：%s" % (t["view"], t["job"], t.get("why") or "检查 %s…" % t.get("fast"))
+    if st == "wait_parent":
+        pn = (" <%s|#%s>" % (_parent_url(t["parent_num"]), t["parent_num"])) if t.get("parent_num") else ""
+        return "⏸ *%s* `%s` 父 job%s：%s" % (t["view"], t["job"], pn, t.get("why") or "检查编译…")
     if st in ("queued", "triggering", "retry_req"):
         return "⏸ *%s* `%s` %s排队中…" % (t["view"], t["job"], "重发 " if t.get("retried") else "")
     if st == "running":
@@ -2106,6 +2261,177 @@ def run_release(p, user, client, resume=None):
             else:
                 t.update(state="admin_err", why=note)
 
+    thread = p.get("thread") or p["ts"]
+
+    def post(text):
+        try:
+            client.chat_postMessage(channel=channel, thread_ts=thread, text=text)
+        except Exception as e:
+            log.warning("post %s: %s", site, e)
+
+    def parent_flow(pts, claim_only=False):
+        """后端 Fast + Admin 走 Jenkins「全站发布」父 job（和他们手点一样）：
+        ① 各 <服务>-Build / build_admin 的最近一次成功 = 发布单版本（不是就编）
+        ② 父 job 被别人占着就等  ③ DRY_RUN 打印、和 ① 逐项比对，贴到线程
+        ④ 对上了才 DRY_RUN=false 真发  ⑤ 从父 job 日志认领它触发的下游构建，交给主循环跟踪。
+        claim_only = 重启后已真发过：只认领，绝不再触发。全程持锁：同一时刻机器人只跑一轮父 job。"""
+        def mine():
+            return [t for t in pts if t["state"] == "wait_parent"]
+
+        def prog(msg, g=None):
+            for t in (g or mine()):
+                if t["state"] == "wait_parent":
+                    t["why"] = msg
+
+        def fail(why, g=None):
+            for t in (g or mine()):
+                if t["state"] == "wait_parent":
+                    t.update(state="admin_err", why=why)
+
+        deploy = ""
+        if _parent_lock.locked():
+            prog("排队：机器人正在跑别的站的父 job，跑完轮到这个站")
+        try:
+            with _parent_lock:
+                dl = time.time() + PARENT_TIMEOUT        # 轮到本站才开始算（批量时前面的站排多久都不算）
+                pnum = pts[0].get("parent_num")
+                if not claim_only:
+                    # ① 编译。同一服务的 target 一组（Admin 可能有几个 job，共用 build_admin）
+                    want, groups = {}, {}
+                    for t in mine():
+                        key = (ADMIN, t["admin_ver"]) if t["which"] == ADMIN else (t["fast"], t["value"])
+                        groups.setdefault(key, []).append(t)
+                    for (bj, ver), g in groups.items():
+                        if bj == ADMIN:
+                            ok, note = ensure_admin_build(ver, dl, lambda m, g=g: prog(m, g))
+                            num = None
+                            if ok:
+                                st, note2, num = admin_status(ver)
+                                if st != "ready":
+                                    ok, note = False, "打完包再看 build_admin 又变了：%s" % note2
+                        else:
+                            ok, note, num = ensure_svc_build(bj, ver, g[0].get("since") or started, dl,
+                                                             lambda m, g=g: prog(m, g))
+                        if not ok:
+                            fail(note, g)
+                            continue
+                        for t in g:
+                            t.update(bno=num, build_note=note)
+                            if bj == ADMIN:
+                                t["admin_note"] = note        # Admin 成功时结论写用的哪次 build_admin
+                        want[g[0]["psvc"]] = (ver, num)
+                    if not mine():
+                        return
+                    deploy = ",".join(sorted({"%s:%s" % (site, t["psvc"]) for t in mine()}))
+                    # ② 父 job 被别人占着（在跑/排队）就等，不插队
+                    while True:
+                        busy = parent_busy()
+                        if not busy:
+                            break
+                        if time.time() > dl:
+                            fail("等「%s」空出来超时：%s" % (PARENT_JOB, busy))
+                            return
+                        prog("等父 job：" + busy)
+                        time.sleep(POLL_EVERY * 2)
+                    # ③ DRY_RUN
+                    prog("父 job DRY_RUN 打印中（DEPLOY=%s）" % deploy)
+                    dq = parent_trigger(deploy, True)
+                    dnum, why = parent_wait_num(dq, dl) if dq else (None, "Jenkins 没返回队列地址")
+                    if not dnum:
+                        fail("父 job DRY_RUN 没跑起来：%s" % why)
+                        return
+                    _parent_mine.add(dnum)
+                    while True:
+                        db = parent_build(dnum)
+                        if not db.get("building") and db.get("result"):
+                            break
+                        if time.time() > dl:
+                            fail("父 job DRY_RUN #%s 超时没结束" % dnum)
+                            return
+                        time.sleep(POLL_EVERY)
+                    dlines = parent_console(dnum)
+                    bad = verify_dry(db.get("description"), dlines, site, want)
+                    if db.get("result") != "SUCCESS":
+                        bad.insert(0, "DRY_RUN #%s 结果是 %s" % (dnum, db.get("result")))
+                    post("%s 父 job DRY_RUN <%s|#%s>%s\n```%s```" % (
+                        site, db.get("url", ""), dnum, "：和发布单对上了，接着真实发布" if not bad
+                        else "：*没对上，不真发*\n• " + "\n• ".join(bad), dry_printout(db.get("description"), dlines)))
+                    rlog(event="parent_dry", site=site, num=dnum, deploy=deploy, ok=not bad, problems=bad or None)
+                    if bad:
+                        fail("父 job DRY_RUN #%s 核对没过：%s" % (dnum, "；".join(bad))[:300])
+                        return
+                    # ④ 真发前再看一眼：DRY_RUN 之后有人又编了，父 job 拿到的就不是刚核对的那次
+                    for (bj, ver), g in groups.items():
+                        if not any(t["state"] == "wait_parent" for t in g):
+                            continue
+                        st, note, num = (admin_status(ver) if bj == ADMIN
+                                         else svc_build_status(bj, ver, g[0].get("since") or started, force=True))
+                        if st != "ready" or str(num) != str(g[0].get("bno")):
+                            fail("DRY_RUN 之后变了，没真发：%s" % note)
+                            return
+                    # ⑤ 真发。触发前先落盘「要真发了」，触发后马上落盘队列号：任何时刻重启都不会再发第二遍
+                    for t in mine():
+                        t.update(parent_deploy=deploy, parent_pre=True)
+                    render()
+                    rq = parent_trigger(deploy, False)
+                    for t in mine():
+                        t.update(parent_q=rq or "?", parent_deploy=deploy, why="父 job 真实发布排队中")
+                    render()
+                    rlog(event="trigger", site=site, job=PARENT_JOB, param="DEPLOY", value=deploy, user=user,
+                         queue=rq, dry=False)
+                    if not rq:
+                        fail("触发了父 job 真实发布但 Jenkins 没返回队列地址，请去页面确认，别直接重发")
+                        return
+                    pnum, why = parent_wait_num(rq, dl)
+                    if not pnum:
+                        fail("父 job 真实发布没跑起来：%s" % why)
+                        return
+                elif not pnum:
+                    # 重启前已经真发了但没记下构建号：按队列号找，找不到按「确认之后、同一 DEPLOY 的那次」找
+                    deploy = pts[0].get("parent_deploy") or ""
+                    q0 = pts[0].get("parent_q")
+                    if q0 and q0 != "?":
+                        pnum, _ = parent_wait_num(q0, time.time() + POLL_EVERY * 3)
+                    pnum = pnum or parent_find_after(deploy, started, dry=False)
+                    if not pnum:
+                        fail("机器人重启时正在触发父 job 真实发布，找不到是哪一次（可能还在排队或没发出去）；"
+                             "没有补发，请去 Jenkins 看「%s」" % PARENT_JOB)
+                        return
+                _parent_mine.add(pnum)
+                for t in mine():
+                    t.update(parent_num=pnum, why="父 job #%s 真实发布中，等它发到这个服务" % pnum)
+                render()
+                # ⑥ 认领：父 job 日志里出现「Starting building: X #N」/「admin-jenkins：X #N」就交给主循环
+                # 认领完也要等父 job 整轮结束才放锁：它的 Admin 队列每发一个站都核对 build_admin 没变，
+                # 下一个站这时去打包会让这一轮中途停下
+                dl2 = max(dl, time.time() + RUN_TIMEOUT)
+                while True:
+                    pb = parent_build(pnum)
+                    over = not pb.get("building") and pb.get("result")
+                    got = parent_claims(parent_console(pnum))
+                    for t in mine():
+                        n = got.get((t["which"], t["job"]))
+                        if n:
+                            try:
+                                url = jget(t["which"], "/job/%s/%s/api/json" % (q(t["job"]), n) + app._q("url")).get("url", "")
+                            except Exception:
+                                url = ""
+                            t.update(state="running", num=n, url=url, why="")
+                    if over:
+                        fail("父 job <%s|#%s> 结束（%s）但没发它，去父 job 日志看原因" % (pb.get("url", ""), pnum, pb.get("result")))
+                        break
+                    if time.time() > dl2:
+                        fail("父 job #%s 一直没发到它（超时），去父 job 日志看" % pnum)
+                        break
+                    time.sleep(POLL_EVERY if mine() else POLL_EVERY * 2)
+        except Exception as e:
+            log.exception("parent flow %s", site)
+            fail("父 job 流程出错：%s: %s" % (type(e).__name__, str(getattr(e, "reason", e))[:150]))
+
+    def start_parent_flow(pts, claim_only=False):
+        if pts:
+            threading.Thread(target=parent_flow, args=(pts, claim_only), daemon=True).start()
+
     try:
         if resume:
             # 重启前没走完的：已触发但没拿到构建号的，按「确认之后开始的那次构建」找回来；
@@ -2122,6 +2448,10 @@ def run_release(p, user, client, resume=None):
             if admin_ts:
                 threading.Thread(target=admin_flow, args=(admin_ts,), daemon=True).start()
             start_build_flows()           # 重启前还在等编译的：重新查（在编就等、编好就用、没编再编）
+            # 走父 job 的：已到真发那步的只认领不重发；还在编译/DRY_RUN 的整轮重来（DRY_RUN 不发布，重来无害）
+            wp = [t for t in targets if t["state"] == "wait_parent"]
+            start_parent_flow([t for t in wp if t.get("parent_pre")], claim_only=True)
+            start_parent_flow([t for t in wp if not t.get("parent_pre")])
             render()
         else:
             # 1. 触发前再看一眼：正在构建的不重复触发
@@ -2140,7 +2470,9 @@ def run_release(p, user, client, resume=None):
                         pass
                 # 后台部署要等 build_admin 有这个版本的包，先挂起，由 admin_flow 放行；
                 # Fast job 要等 <服务>-Build 有这个版本的包，由 build_flow 放行（重发的已带构建号，直接发）
-                if t.get("admin_ver"):
+                if t.get("via_parent"):
+                    t["state"] = "wait_parent"
+                elif t.get("admin_ver"):
                     t["state"] = "wait_admin"
                 elif t.get("fast") and not t.get("bno"):
                     t["state"] = "wait_build"
@@ -2153,6 +2485,8 @@ def run_release(p, user, client, resume=None):
                 threading.Thread(target=admin_flow, args=(admin_ts,), daemon=True).start()
             # 2a'. Fast：每个 <服务>-Build 一个线程，编好就发，不互相等
             start_build_flows()
+            # 2a''. 后端 + Admin 走父 job：一个站一轮（编译 → DRY_RUN 核对 → 真发 → 认领）
+            start_parent_flow([t for t in targets if t["state"] == "wait_parent"])
             # 2b. 其它服务逐个触发（间隔 1 秒，别一瞬间打满 WAF）
             for t in targets:
                 if t["state"] == "triggering":
@@ -2161,11 +2495,10 @@ def run_release(p, user, client, resume=None):
                     time.sleep(1)
         # 3. 跟踪：队列 -> 拿到构建号 -> 等构建结束
         snap = lambda: [(t["state"], t.get("num"), t.get("why")) for t in targets]
-        last = snap()
+        last = None          # 不在这里取基线：后台线程可能已经改过状态，第一轮一律刷新一次
         q404 = {}
-        ACTIVE = ("queued", "running", "wait_admin", "wait_build", "triggering", "retry_req")
+        ACTIVE = ("queued", "running", "wait_admin", "wait_build", "wait_parent", "triggering", "retry_req")
         deadline = started + RUN_TIMEOUT
-        thread = p.get("thread") or p["ts"]
         with _plans_lock:
             LIVE[site] = targets
         while True:
@@ -2174,6 +2507,9 @@ def run_release(p, user, client, resume=None):
                     # 在锁里摘掉：retry_one 要么赶在这之前把 job 塞回来（本轮接着跟），要么看不到 LIVE 走单独发布
                     LIVE.pop(site, None)
                     break
+            if any(t["state"] == "wait_parent" for t in targets):
+                # 父 job 那轮有自己的时限（排队等别人也算），它在走就别按站点时限判超时
+                deadline = max(deadline, time.time() + POLL_EVERY * 3)
             if time.time() > deadline:
                 for t in targets:
                     if t["state"] in ACTIVE:
@@ -2183,10 +2519,19 @@ def run_release(p, user, client, resume=None):
                 break
             time.sleep(POLL_EVERY)
             # 3a. 点了「马上重发」的：清掉上次结果重新触发，跟踪时限从现在起重新算
+            #     走父 job 的不直接点 job，重新走一轮父 job（编译 → DRY_RUN 核对 → 真发）
+            rp_ts = []
             for t in targets:
                 if t["state"] == "retry_req":
-                    for k in ("num", "url", "build", "why", "queue", "early_posted"):
+                    for k in ("num", "url", "build", "why", "queue", "early_posted", "art_err",
+                              "parent_q", "parent_num", "parent_pre", "parent_deploy"):
                         t.pop(k, None)
+                    if t.get("via_parent"):
+                        t.pop("bno", None)              # 重新走一轮会重新定构建号
+                        t["retried"] = t.get("retried", 0) + 1
+                        t["state"] = "wait_parent"
+                        rp_ts.append(t)
+                        continue
                     t["retried"] = t.get("retried", 0) + 1
                     try:
                         lb = jget(t["which"], "/job/%s/api/json" % q(t["job"]) + app._q("inQueue,lastBuild[building]"))
@@ -2201,6 +2546,10 @@ def run_release(p, user, client, resume=None):
                     trigger(t)
                     deadline = max(deadline, time.time() + RUN_TIMEOUT)
                     render()
+            if rp_ts:
+                start_parent_flow(rp_ts)
+                deadline = max(deadline, time.time() + RUN_TIMEOUT)
+                render()
             for t in targets:
                 try:
                     if t["state"] == "queued":
@@ -2319,7 +2668,7 @@ def run_release(p, user, client, resume=None):
             rp = {"site": site, "disp": p.get("disp", ""), "channel": channel, "thread": thread,
                   "at": time.time(), "summary": text, "batch": p.get("batch"),
                   "head": "*%s %s 重发失败的 %d 个*" % (site, p.get("disp", ""), len(retry)),
-                  "targets": [{k: t[k] for k in ("which", "view", "job", "pname", "value", "admin_ver", "fast", "bno", "since") if k in t}
+                  "targets": [{k: t[k] for k in ("which", "view", "job", "pname", "value", "admin_ver", "fast", "bno", "since", "via_parent", "psvc") if k in t}
                               for t in retry]}
             with _plans_lock:
                 PLANS[pid] = rp
@@ -2360,7 +2709,7 @@ def _post_early_fail(p, site, t, thread, client):
     with _plans_lock:
         PLANS[pid] = {"site": site, "disp": p.get("disp", ""), "channel": p["channel"], "thread": thread,
                       "at": time.time(), "early": True, "job": t["job"], "head": head,
-                      "targets": [{k: t[k] for k in ("which", "view", "job", "pname", "value", "fast", "bno", "since") if k in t}]}
+                      "targets": [{k: t[k] for k in ("which", "view", "job", "pname", "value", "admin_ver", "fast", "bno", "since", "via_parent", "psvc") if k in t}]}
     try:
         client.chat_postMessage(channel=p["channel"], thread_ts=thread, text=head,
                                 blocks=_sections(head) + retry_one_blocks(pid, site, t))
@@ -2376,7 +2725,7 @@ def resume_all(client):
         with _plans_lock:
             RUNNING.add(site)
             if has_pages([t for t in r.get("targets") or []
-                          if t.get("state") in ("queued", "running", "triggering", "retry_req")]):
+                          if t.get("state") in ("queued", "running", "triggering", "retry_req", "wait_parent")]):
                 PAGES_RUN.add(site)
         try:
             client.chat_postMessage(channel=r["channel"], thread_ts=r.get("thread") or r["ts"],

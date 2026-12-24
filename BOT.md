@@ -56,11 +56,20 @@
 - **核对比 Git 实际拉到的分支**（`lastBuiltRevision`），不比自己传的参数（比参数永远相等）。
 - **按视图发**（`web ar107 [分支]`）：`parse_view_cmd` 只认精确别名；必须在「服务清单」判断**之前**解析——发布单解析会把 `web ar107` 当成一行「web → ar107」把清单改坏。带分支 = 临时用，不改清单、不受过期限制。分支名长得像站点编号（新站分支叫 `ar110`）时，同一个编号第二次出现当分支：`web ar110 ar110`。
 - **后端只发 Fast-* 那套（12-24 起，取代 11-25 的「只发 Old」）**：Fast job 名 `ARxxx-服务`（无国家后缀，参数 `BUILD_NO` = `服务-Build` 的构建号，从那次编译拷包部署）。`app.keep_job` 把 Old-* 后端 job（带国家后缀）从计划和核对里排除；H5Web（Pages）和后台 Admin 不变。
-  - 发版：计划里每个 Fast job 写要求的 TAG 和要用的编译：`服务-Build` 已有这个 TAG 的成功编译且包还在（Build 只留最近 10 次的包）→ 直接用；没有 → 机器人编一次（`buildWithParameters?TAG=`，同版本全局只编一次，两站并发也只编 1 次，`_svc_lock` + `_svc_inflight`）。浮动分支（master/uat/feature/…）只复用服务清单记下之后编的，更早的重编。然后把构建号**显式**传给 `BUILD_NO`，不用默认的 lastSuccessfulBuild。
+  - 发版（12-24 改走父 job，和团队手点流程一致）：后端 Fast job 和后台 Admin 不再由机器人直接点，而是驱动 Jenkins「全站发布-真实发布到各个站点」父 job（`BOT_PARENT_JOB`）。一个站一轮 `parent_flow`：
+    1. 编译：父 job 开始时取各 `服务-Build` / build_admin 的**最近一次成功**（不认 TAG），所以机器人先保证最近一次成功 = 发布单版本（`svc_build_status` / `ensure_svc_build`）：最近一次成功不是这个 TAG、包被清、浮动分支早于服务清单时刻 → 编一次（同版本全局只编一次）；有别的版本在编 → 等它编完再判断；自己编完又被别人顶掉 → 报失败，不编第二次。
+    2. 父 job 被别人占着（在跑/排队）→ 等，最多 `PARENT_TIMEOUT`（1 小时）。
+    3. `DEPLOY=站:服务,...&DRY_RUN=true` 打印，`verify_dry` 比对：描述里每个服务的构建号/TAG = 第 1 步核对的、站点列表有本站、日志没有 ⚠/认不出的勾选/本站会跳过。打印贴到线程；对不上 → 全部判「没发」，带原因和重发按钮。
+    4. 真发前再查一次最近一次成功没变；先落盘 `parent_pre`，再 `DRY_RUN=false` 真发，马上落盘队列号/构建号。
+    5. 认领：从父 job 日志 `Starting building: X #N`（Fast）/ `admin-jenkins：X #N`（Admin）拿下游构建号交给主循环跟踪；父 job 结束还没认领到的判「父 job 没发它」。认领完也持锁到父 job 整轮结束（它的 Admin 队列每个站都核对 build_admin 没变，下一站这时打包会让它中途停）。
+    - 全程 `_parent_lock`：同一时刻机器人只跑一轮父 job，多站按顺序。机器人自己触发的父 job 构建号/队列号在 `_parent_mine(_q)`，确认拦截只拦别人的。
+    - 重启：已 `parent_pre` 的只认领（按队列号 → 按「确认后、同 DEPLOY、DRY_RUN=false」的构建找），找不到如实报「没有补发」；没到真发那步的整轮重来（DRY_RUN 不发布，重来无害）。
+    - 重发：走父 job 的 target 重发 = 再走一轮父 job（只勾失败的服务），不直接点 Fast job。
+    - H5Web 这次没改，仍由机器人直接触发 Pages job。
   - 核对：Fast job 自己不拉代码。机器人从构建日志 `Copied 1 artifact from "X-Build" build number N` 取**实际**拷的那次编译，比它 Git 实际拉到的分支；拷的和传的不一致 → ⚠ 发错包；日志里找不到 → ⚠ 版本没核对成（不当成功）。网页版按 BUILD_NO 参数找那次编译；BUILD_NO 不是数字（有人手点没填）→ 按部署前最后一次成功编译推断并注明。
   - Jenkins 上「全站发布-真实发布到各个站点」（`BOT_PARENT_JOB`）在跑或排队时，计划带 ⛔，确认被拦（计划保留）；查不到它的状态也拦。
   - 指令写 `old-xxx` 直接拒绝（不会悄悄发成 Fast）；`fast-xxx` / `xxx` 都认。`rebatejob ar107` 现在要写分支（RebateJob-Build 有 TAG 参数了）。
-  - 测试：`local/t_fast.py`（假 Jenkins，覆盖以上全部 + 重启续跟 wait_build）。
+  - 测试：`local/t_parent.py`（假 Jenkins + 假父 job，32 项：正常一轮/两站串行同版本只编一次/DRY 对不上不真发/DRY 有 ⚠ 不真发/父 job 没发某服务/等别人/确认拦截只拦别人/重启 4 种/重发走父 job/拷错包）；`local/t_fast.py` 剩索引、拦截、指令解析。
 - **没有分支参数的 job**（RebateJob 全部 78 个，分支写死在流水线里）：要求的分支 = 它上次实际拉的分支才发（POST `/build` 不传参），发完照样按 Git 实际分支核对；不一致就拒发并说明。
 - **中台/非中台不靠猜**：来自站点清单的分组标题；没有就问。标题后面可以带说明（`中台站（34个）   feature/v3-uat …`）。
 - **build_admin 同一版本只打一次**：最近成功构建已是该版本就跳过；否则机器人触发一次（参数 `TAG`），全局锁 + 在途记录防两站并发重复打包；有包后才发本站后台部署 job。
