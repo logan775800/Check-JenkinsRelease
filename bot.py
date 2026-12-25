@@ -3858,15 +3858,44 @@ def handle(text, channel, user, thread=None, say=None):
     return "没看懂。\n" + HELP
 
 
+SLOW_NOTICE = float(os.environ.get("BOT_SLOW_NOTICE", "5"))     # 几秒没回话就先说一声；0 = 关
+
+
 def _reply(event, say, thread):
+    done, lock = [False], threading.Lock()       # done=已经回过话（或处理完了），不用再提示
+
+    def say_(**kw):
+        with lock:
+            done[0] = True
+        return say(**kw)
+
+    def notice():
+        with lock:                               # 锁里发：保证「稍等」不会跑到正式回复后面
+            if done[0]:
+                return
+            done[0] = True
+            try:
+                say(text="⏳ 正在读 Jenkins，稍等。", thread_ts=thread)
+            except Exception as e:
+                log.warning("slow notice: %s", e)
+
+    tm = threading.Timer(SLOW_NOTICE, notice) if SLOW_NOTICE > 0 else None
+    if tm:
+        tm.daemon = True
+        tm.start()
+    t0 = time.time()
     try:
-        msg = handle(event.get("text", ""), event.get("channel"), event.get("user"), thread,
-                     lambda **kw: say(**kw))
+        msg = handle(event.get("text", ""), event.get("channel"), event.get("user"), thread, say_)
     except Exception as e:                  # 任何异常都要回话：静默 = 他以为机器人坏了或在跑
         log.exception("handle failed")
         msg = "出错了：%s: %s" % (type(e).__name__, str(e)[:300])
+    finally:
+        if tm:
+            tm.cancel()
+        if time.time() - t0 > 5:
+            log.warning("这条指令处理了 %.1f 秒", time.time() - t0)
     if msg:
-        say(text=msg, thread_ts=thread)
+        say_(text=msg, thread_ts=thread)
 
 
 @bolt.event("app_mention")

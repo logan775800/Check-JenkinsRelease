@@ -17,7 +17,10 @@ Jenkins 发版核对 · 本地网页版
 """
 import base64
 import difflib
+import gzip
+import http.client
 import json
+import logging
 import os
 import re
 import ssl
@@ -180,14 +183,45 @@ def _lock_for(key):
 
 
 # ---------------------------------------------------------------- Jenkins 访问
+# 12-25：CF 把一次 /api/json 绕到东京节点，1.6MB 卡了 89 秒（平时 0.2 秒）。urllib 的 timeout 只管「多久没收到字节」，
+# 慢慢滴数据永远不超时，所以按总时长断开、换新连接重试。最后一次用调用方原来的上限（最多 60 秒）：
+# Jenkins 真慢（刚重启、冷缓存）时仍然拿得到数据，不会因为加了重试反而查不到。
+GET_TRIES = (10, 15, 60)
+_net_log = logging.getLogger("jenkins_get")
+
+
+def _read_all(r, deadline):
+    """读完整个响应，总时长超过 deadline 就抛 TimeoutError。"""
+    buf = []
+    while True:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("读到一半超时，已收 %d 字节" % sum(map(len, buf)))
+        try:
+            r.fp.raw._sock.settimeout(left)      # 单次 recv 也不许超过剩余时间；拿不到 socket 就用建连接时的超时
+        except AttributeError:
+            pass
+        chunk = r.read1(65536)
+        if not chunk:
+            break
+        buf.append(chunk)
+    if r.length:                                 # read1 遇到对端提前断开不报错，自己核对有没有收全
+        raise http.client.IncompleteRead(b"", r.length)
+    raw = b"".join(buf)
+    if (r.headers.get("Content-Encoding") or "").lower() == "gzip":
+        raw = gzip.decompress(raw)               # 截断/损坏会抛 EOFError / OSError，走重试
+    return raw
+
+
 def jenkins_get(path, user, token_, timeout=180, base=None):
-    """base 不传就是 AR 那套 Jenkins；后台那套把它的地址传进来。"""
+    """base 不传就是 AR 那套 Jenkins；后台那套把它的地址传进来。只读 GET，超时/断线自动换连接重试。"""
     url = (base or JENKINS_URL) + path
     req = urllib.request.Request(url)
     token = base64.b64encode(f"{user}:{token_}".encode("ascii")).decode("ascii")
     req.add_header("Authorization", "Basic " + token)
     # 站点前面有 WAF，会按 User-Agent 拦截：python-urllib 的默认 UA 直接 403，必须伪装成浏览器
     req.add_header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) JenkinsReleaseCheck/1.0")
+    req.add_header("Accept-Encoding", "gzip")    # 全量 job 列表 1.6MB → 42KB（12-25 实测，内容一致）
     ctx = None
     if url.lower().startswith("https"):
         ctx = ssl.create_default_context()
@@ -201,8 +235,21 @@ def jenkins_get(path, user, token_, timeout=180, base=None):
         if os.environ.get("JENKINS_SKIP_CERT") == "1":
             ctx.check_hostname = False
             ctx.verify_mode = ssl.CERT_NONE
-    with urllib.request.urlopen(req, timeout=timeout, context=ctx) as r:
-        return json.loads(r.read().decode("utf-8"))
+    limits = [min(x, timeout) for x in GET_TRIES]
+    for i, limit in enumerate(limits):
+        t0 = time.monotonic()
+        try:
+            with urllib.request.urlopen(req, timeout=limit, context=ctx) as r:
+                raw = _read_all(r, t0 + limit)
+            break
+        except urllib.error.HTTPError:           # 401/403/404/5xx 是明确答复，重试没用
+            raise
+        except (OSError, EOFError, http.client.HTTPException) as e:
+            _net_log.warning("第 %d/%d 次读 Jenkins 失败，用了 %.1f 秒：%s %s（%s）", i + 1, len(limits),
+                             time.monotonic() - t0, type(e).__name__, str(e)[:120], path.split("?")[0][:80])
+            if i == len(limits) - 1:
+                raise
+    return json.loads(raw.decode("utf-8"))
 
 
 def _q(tree):
