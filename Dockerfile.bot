@@ -3,7 +3,7 @@
 FROM python:3.12-alpine
 RUN apk add --no-cache tzdata && pip install --no-cache-dir "slack_bolt==1.30.0" "slack_sdk==3.45.0" "websocket-client>=1.8,<2"
 WORKDIR /app
-COPY app.py bot.py pages_check.py /app/
+COPY app.py bot.py pages_check.py release_link.py /app/
 RUN adduser -D -H -u 10001 appuser
 USER appuser
 ENV TZ=UTC PYTHONUNBUFFERED=1

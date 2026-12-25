@@ -97,6 +97,7 @@ def admin_ready():
 # 这样 "Web-Pages" / "web pages" / "webpages" / "WEB_PAGES" 都归到同一个键，不用逐个列。
 COMPONENT_ALIAS = {
     "web": "Pages", "pages": "Pages", "webpages": "Pages",
+    "会员端": "Pages",                  # 12-25 Logan 确认：发布单「v1会员端」= H5Web
     "前端": "Pages", "web页面": "Pages", "页面": "Pages", "前端页面": "Pages",
     "lotteryapi": "LotteryApi", "lottery": "LotteryApi",
     "webintranetapi": "WebIntranetApi", "intranetapi": "WebIntranetApi",
@@ -657,6 +658,9 @@ _MULTI_COLON_PAIRS = re.compile(r"^(?:[^\s:：]+\s*[:：]\s*[^\s:：]+\s*){2,}$"
 _COLON_PAIR = re.compile(r"([^\s:：]+)\s*[:：]\s*([^\s:：]+)")
 
 
+_MULTI_KW = re.compile(r"(?i)(tag|分支|branch|标签)\s*[:：]")
+
+
 def parse_multi(rest):
     """「非中台 uat / 中台 v3-uat」-> [(group, site, val), ...]；有一段看不懂就整体返回 None。"""
     out = []
@@ -807,6 +811,11 @@ def parse_components(text):
                              f"多个分组请写成「非中台 uat / 中台 v3-uat」，或分行写")
                 cur_comp = None
                 continue
+            if not name and not not_here and _MULTI_KW.search(line):
+                # 12-25：「v1会员端： → 分支：中台 feature/v3-uat」名字不认识时整行静默消失，没有任何提示
+                warns.append(f"不认识的组件名「{raw}」，这一行已跳过（未核对）：{line.strip()[:120]}")
+                cur_comp = None
+                continue
         if m:
             raw = m.group("name").strip()
             val = (m.group("val") or "").strip()
@@ -851,7 +860,8 @@ def parse_components(text):
                     continue
 
         # C) 限定词行：只有在「当前组件」已确定、且本行没有箭头时才解释，避免误吃正文
-        if cur_comp and not re.search(r"→|->|=>|➔|⇒|➜", line):
+        # 带网址的行不是限定词：12-10 真实发布单「1. 脚本工单：<https://…>」被当成了 LotteryApi 的一个分组分支
+        if cur_comp and "://" not in line and not re.search(r"→|->|=>|➔|⇒|➜", line):
             q = _QUAL_LINE.match(line)
             if q:
                 label, val = q.group("label").strip(), q.group("val").strip()
@@ -864,8 +874,11 @@ def parse_components(text):
                     add(cur_comp, cur_raw, val, site=codes[0])
                 else:                              # 非中台版本分支： main-3.04
                     g = canon_group(re.sub(r"[（(][^）)]*[）)]", "", label))
-                    if g:
+                    # 分组名必有中文（同 parse_multi）：「del cacheKey:UserWithdrawType」这种 Redis 命令不是分组
+                    if g and re.search(r"[一-龥]", g):
                         add(cur_comp, cur_raw, val, group=g)
+                    elif g and _MULTI_KW.search(line):
+                        warns.append(f"这一行没认出是哪个组件，已跳过（未核对）：{line.strip()[:120]}")
     return comps, warns
 
 

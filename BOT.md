@@ -12,6 +12,7 @@
 |---|---|
 | `bot.py` | 机器人本体（Slack 事件、计划、触发、跟踪、看板、记录） |
 | `app.py` | 网页版；机器人 `import app` 复用发布单解析、站点/组件识别、`run_check` 核对、Jenkins 访问 |
+| `release_link.py` | 发布单链接的解析（纯文本处理，不连 Slack/Jenkins）；`Dockerfile.bot` 里要一起 COPY |
 | `Dockerfile.bot` | 机器人镜像（网页版坚持零依赖，机器人要 `slack_bolt`，所以单独一个镜像） |
 | `docker-compose.yml` | 两个服务：`jenkins-check`（网页）、`jenkins-bot`（机器人） |
 
@@ -35,6 +36,7 @@
 | `ADMIN_JENKINS_URL` `ADMIN_JENKINS_USER` `ADMIN_JENKINS_TOKEN` | 仓库目录 `.env` | 后台那套；不配则后台服务不发 |
 | `SLACK_APP_TOKEN`（xapp-）`SLACK_BOT_TOKEN`（xoxb-） | 仓库外 `/data/release-bot/.env` | chmod 600 |
 | `BOT_ALLOWED_USERS` | 仓库外 `/data/release-bot/.env` | 能点「确认发布」的 Slack user id，逗号分隔。**空 = 谁都不能发**（安全默认）。加人 = 给他生产发布权限 |
+| `BOT_READONLY_CHANNELS` | 仓库外 `/data/release-bot/.env` | 只读频道 ID，逗号分隔：机器人进去只为了读发布单，那里有人 @ 它不响应 |
 | `BOT_TZ` | compose | 消息里的时间时区，默认 `Asia/Dubai`（UTC+4） |
 | `BOT_STALE_HOURS` | 环境变量 | 服务清单多久没更新就不给确认按钮，默认 12 |
 | `BOT_BOARD_EVERY` | 环境变量 | 有站点在发布时看板刷新间隔（秒），默认 60 |
@@ -54,6 +56,13 @@
 
 - **触发构建一律显式传参**（`buildWithParameters?TAG=…` / `BRANCH_NAME=…`），不用 job 默认值；分支简写（`v3-uat`）先在 Jenkins 历史值里唯一匹配成全名（`feature/v3-uat`），匹配不上或多个就拒发。
 - **核对比 Git 实际拉到的分支**（`lastBuiltRevision`），不比自己传的参数（比参数永远相等）。
+- **发布单链接**（`@jenkins-bot <Slack 链接>`，12-25）：`cmd_link` 读原文（`conversations.replies`，机器人要在那个频道里）→ `release_link.parse_post` → `audit_post` 逐站对 Jenkins → 「确认清单」按钮（`confirm_list`）只写 `state.json` 的服务+站点清单，**不触发发布**；之后照旧 `@jenkins-bot ar036`。
+  - 只取 V1：站点只从【发布环境】取（发布内容里提到的站号不算），服务只从【发布步骤】取；支付中台/工单/GameSaas/SQL 行列在「不由机器人发」。
+  - 每一行都要有去处，看不懂就不给按钮、不猜：不认识的服务、分支写法看不懂、标题站数和实际不符、某组没写分支、同一服务两个分支、删除线/「先不发」、`ar077-web` 单站写法、缺 job。新写法确认是哪个服务后加进 `app.COMPONENT_ALIAS`。
+  - 只提醒不拦：换分支、版本倒退、分批、编辑过、超过 12 小时、线程里提到分支/站点调整。
+  - 点确认时重新读原文，和审核时不一样就不记。审核 15 分钟有效，只在内存里（重启失效）。
+  - 链接必须单独发：`web ar035 <链接>` 直接拒绝，否则链接会被当成分支。
+  - 测试：`local/t_release_link.py`（含真实发布单回放、和旧解析器对比）、`local/live_audit.py`（真 Jenkins 只读审核）。
 - **按视图发**（`web ar107 [分支]`）：`parse_view_cmd` 只认精确别名；必须在「服务清单」判断**之前**解析——发布单解析会把 `web ar107` 当成一行「web → ar107」把清单改坏。带分支 = 临时用，不改清单、不受过期限制。分支名长得像站点编号（新站分支叫 `ar110`）时，同一个编号第二次出现当分支：`web ar110 ar110`。
 - **后端只发 Fast-* 那套（12-24 起，取代 11-25 的「只发 Old」）**：Fast job 名 `ARxxx-服务`（无国家后缀，参数 `BUILD_NO` = `服务-Build` 的构建号，从那次编译拷包部署）。`app.keep_job` 把 Old-* 后端 job（带国家后缀）从计划和核对里排除；H5Web（Pages）和后台 Admin 不变。
   - 发版（12-24 改走父 job，和团队手点流程一致）：后端 Fast job 和后台 Admin 不再由机器人直接点，而是驱动 Jenkins「全站发布-真实发布到各个站点」父 job（`BOT_PARENT_JOB`）。一个站一轮 `parent_flow`：

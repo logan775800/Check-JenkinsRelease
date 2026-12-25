@@ -38,6 +38,7 @@ from datetime import datetime, timedelta, timezone
 
 import app
 import pages_check
+import release_link
 from slack_bolt import App
 # 12-17 他定：Socket 客户端换 websocket-client 版（slack_sdk 自带版 12-13/12-17 两次 BrokenPipe 死循环）。
 # BOT_SOCKET_IMPL=builtin 切回旧版（不用重打镜像）。看门狗两种都适用：日志同记在 app.logger、关键词相同。
@@ -55,6 +56,8 @@ INDEX_TTL = 120
 PARAM_NAMES = ("TAG", "BRANCH_NAME", "BRANCH")   # 同 app.read_build：各类 job 参数名不统一
 # 能点「确认发布」的 Slack user id。默认空 = 谁都不能发（安全的默认值），在 /data/release-bot/.env 里配
 ALLOWED = {u.strip() for u in os.environ.get("BOT_ALLOWED_USERS", "").split(",") if u.strip()}
+# 只读频道（发布单所在的频道）：机器人进去只为了读发布单，那里有人 @ 它也不响应（12-25 他定），逗号分隔
+READONLY_CHANNELS = {c.strip() for c in os.environ.get("BOT_READONLY_CHANNELS", "").split(",") if c.strip()}
 PLAN_TTL = 15 * 60          # 计划出了 15 分钟没确认就作废：Jenkins 状态可能已经变了
 STALE_SERVICES = float(os.environ.get("BOT_STALE_HOURS", "12")) * 3600   # 服务清单多久没更新算「可能过期」
 POLL_EVERY = 8
@@ -1343,6 +1346,9 @@ def admin_site_jobs(site):
 HELP = """*jenkins-bot 操作用法*  （频道里 @jenkins-bot 加指令；私聊机器人不用 @）
 
 *一、整轮发版*  （多个站、每个站发全部服务）
+*最省事：直接贴发布单链接* 　`@jenkins-bot https://…slack.com/archives/…`
+　 → 机器人读出 V1 的站点、服务、分支，逐站核对后列出来 → 你点 *确认清单* （只记清单，不发布）→ 再 `@jenkins-bot ar036` 逐站发。用了链接就不用做下面 1、2
+　 只取 V1；支付中台/工单/SQL 只列出来提醒。有看不懂的行就不给确认按钮
 1. 记服务清单（每次发版先发一次）：`@jenkins-bot 服务` 换行贴「服务 → 分支」几行
 　 例：`Web → 分支：非中台 uat ／ 中台 feature/v3-uat` （`非中台：uat / 中台：feature/v3-uat` 这样带冒号也行）；整份发布单贴进来也行，站点清单和分组会一起记住
 　 贴完看机器人回的「已记下」：H5Web 应该是 *（非中台）uat* 和 *（中台）feature/v3-uat* 两条，分组名不对就别往下发
@@ -1482,6 +1488,196 @@ def cmd_sites(channel, text, user):
     board_async(channel, create=True, new_round=True)          # 新一轮发版：频道里发一条看板，之后有站点在发布时每分钟自动刷新
     return ("已记下这次发版的 %d 个站点（%s）。\n📋 发版看板已发在频道里，有站点在发布时每分钟自动刷新；"
             "也可以随时 `@jenkins-bot 进度`。" % (len(sites), "、".join("%s %d" % (g, len(v)) for g, v in gs.items())))
+
+
+# ---------------------------------------------------------------- 发布单链接（12-25 他要的）：读原文 → 审核 → 确认后记成清单，不发布
+LISTS = {}                      # 审核 id -> {"post", "ref", "raw", "at", "channel", "text"}
+
+
+def fetch_post(ref):
+    """读链接指向的那条消息和它的线程回复。返回 (消息, 回复列表)；读不到抛 RuntimeError（说人话）。"""
+    ch, ts, th = ref
+    try:
+        msgs, cur = [], None
+        for _ in range(5):
+            r = bolt.client.conversations_replies(channel=ch, ts=th or ts, limit=200, **({"cursor": cur} if cur else {}))
+            msgs += r.get("messages") or []
+            cur = (r.get("response_metadata") or {}).get("next_cursor")
+            if not cur:
+                break
+    except Exception as e:
+        resp = getattr(e, "response", None)
+        err = (resp.get("error") if resp is not None else "") or str(e)[:120]
+        why = {"not_in_channel": "机器人不在那个频道里，先在那个频道发 `/invite @jenkins-bot`",
+               "channel_not_found": "找不到那个频道（私有频道要先把机器人拉进去）",
+               "thread_not_found": "那条消息不存在或已删除"}.get(err, err)
+        raise RuntimeError("读不到这条 Slack 消息：%s" % why)
+    m = next((x for x in msgs if x.get("ts") == ts), None)
+    if not m:
+        raise RuntimeError("读不到这条 Slack 消息：可能已删除")
+    return m, [x for x in msgs if x.get("ts") != ts]
+
+
+def _thread_hints(replies):
+    """线程里人写的、像是在改发布内容的回复（提到站点编号+动作，或分支/tag）。只提醒，不自动采纳。"""
+    out = []
+    for x in replies:
+        t = release_link.clean(x.get("text"))
+        t = re.sub(r"\s+", " ", t).strip()
+        if x.get("bot_id") or not t:
+            continue
+        if re.search(r"(?i)master_|feature/|masterBranch|分支|\btag\b", t) or (
+                re.search(r"(?i)\bar\s*-?\d{2,3}", t) and re.search(r"不发|先不|加上|加个|漏|改成|换成|撤|回滚|暂停", t)):
+            out.append("%s %s" % (fmt_ts(float(x["ts"])), t[:100]))
+    return out[-3:]
+
+
+def _older(last, val):
+    """同一系列 tag，这次的版本比站上现在的旧（贴错旧发布单 = 版本倒退）。"""
+    f = lambda v: re.match(r"^(.*_V)(\d+)\.(\d+)_(\d+)$", app.normalize_ref(v or ""))
+    a, b = f(last), f(val)
+    return bool(a and b and a.group(1) == b.group(1) and
+                tuple(map(int, b.groups()[1:])) < tuple(map(int, a.groups()[1:])))
+
+
+def audit_post(post, post_ts, jobs):
+    """逐站对 Jenkins。返回 (站点行, 问题, 提醒, 已发过的站)。「已发过」= 发布单发出之后，每个 job 都成功构建过同一分支。"""
+    rows, bad, warn, done_sites, switched, older = [], [], [], [], {}, {}
+    vals = {}
+    for c in post["comps"]:
+        if c["name"] == app.ADMIN_COMP:
+            continue
+        v, note = resolve_value(c["expect"], c["name"], jobs)
+        vals[c["key"]] = v
+        if v is None:
+            bad.append("「%s」%s" % (c["raw"], note))
+        elif note:
+            warn.append("「%s」`%s`：%s" % (c["raw"], c["expect"], note))
+    known = {j["site"] for j in jobs.values()}
+    detail = len(post["sites"]) * len(post["comps"]) <= 20        # 站多服务多时只写数量，job 名等出计划再看
+    for s in post["sites"]:
+        site = s["site"]
+        if site not in known:
+            bad.append("%s：Jenkins 上没有这个站点的任何 job，编号写错或已下线" % site)
+            continue
+        n = done = 0
+        names_out = []
+        for c in post["comps"]:
+            if c["group"] and c["group"] != s["group"]:
+                continue
+            view = _view_name(c["name"])
+            if c["name"] == app.ADMIN_COMP:
+                names = admin_site_jobs(site)
+                if not names:
+                    bad.append("%s：后台 Jenkins 里没找到它的部署 job（没有，或后台 Jenkins 连不上）" % site)
+                n += len(names)
+                names_out += ["`%s` （是否已发请看后台 Jenkins，这里不核对）" % x for x in names]
+                continue
+            names = sorted(k for k, j in jobs.items() if j["site"] == site and j["comp"] == c["name"])
+            if not names:
+                bad.append("%s：没有 %s 的 job" % (site, view))
+            for k in names:
+                j, v = jobs[k], vals[c["key"]]
+                n += 1
+                same = bool(v and j["last"]) and app.ref_matches(j["last"], v)
+                mark = ""
+                if j["building"]:
+                    mark = " ⏳正在构建"
+                elif same and j["result"] == "SUCCESS" and j["ts"] > post_ts:
+                    done += 1
+                    mark = " ✅%s 已发" % fmt_ts(j["ts"])
+                elif v and branch_switch(j["last"], v):
+                    switched.setdefault((view, app.normalize_ref(j["last"]), v), []).append(site)
+                    mark = " ↔换分支"
+                elif v and _older(j["last"], v):
+                    older.setdefault((view, v), []).append("%s 现在是 `%s`" % (site, app.normalize_ref(j["last"])))
+                    mark = " ⬇版本倒退"
+                names_out.append("`%s`%s" % (k, mark))
+        full = n > 0 and done == n
+        if full:
+            done_sites.append(site)
+        head = "• *%s* %s%s　%s" % (site, s["name"], "（%s）" % s["group"] if s["group"] else "",
+                                    "✅ 发布单之后已发过" if full else "%d 个 job%s" % (
+                                        n, "，其中 %d 个已发过" % done if done else ""))
+        rows.append((s["batch"], head + ("\n　　" + "、".join(names_out) if detail and names_out else "")))
+    for (view, v), ss in older.items():
+        warn.append("*版本倒退* ：%s 本次 `%s` 比站上现有的旧，是不是贴了旧发布单？%s%s" % (
+            view, v, "、".join(ss[:3]), " 等 %d 个站" % len(ss) if len(ss) > 3 else ""))
+    for (view, a, b), ss in switched.items():
+        warn.append("%s 换分支：上次 `%s` → 本次 `%s`（%s）" % (view, a, b, "、".join(ss)))
+    for s in post["sites"]:
+        g = STATE["site_groups"].get(s["site"], "")
+        if s["group"] and g in release_link.GROUPS and g != s["group"]:
+            warn.append("%s 发布单写的是「%s」，机器人之前记的是「%s」" % (s["site"], s["group"], g))
+    return rows, bad, warn, done_sites
+
+
+def cmd_link(channel, ref, thread, say):
+    """`@jenkins-bot <发布单链接>`：只读 + 审核；确认按钮只记清单。"""
+    try:
+        m, replies = fetch_post(ref)
+    except RuntimeError as e:
+        say(text=str(e), thread_ts=thread)
+        return
+    raw, post_ts = m.get("text") or "", float(ref[1])
+    post = release_link.parse_post(raw)
+    if not post["comps"]:
+        out = ["这张发布单里没有机器人能发的 V1 服务，清单没动。"]
+        out += ["• ❌ " + p for p in post["problems"]] + ["• 不归机器人发：%s" % x for x in post["others"][:12]]
+        say(text="\n".join(out), thread_ts=thread)
+        return
+    rows, bad, warn, done = audit_post(post, post_ts, jenkins_index(force=True))
+    bad = post["problems"] + bad
+    if m.get("edited"):
+        warn.append("发布单在 %s 编辑过，这里按编辑后的内容" % fmt_ts(float(m["edited"].get("ts") or post_ts)))
+    if len(post["batches"]) > 1:
+        warn.append("发布单分 %d 批发，机器人不会自动等批次，按批 @ 站点、别用 all" % len(post["batches"]))
+    if time.time() - post_ts > STALE_SERVICES:
+        warn.append("这是 %s 的发布单（%s前），确认是不是这一张" % (fmt_ts(post_ts), _ago(post_ts)))
+    warn += ["线程里有人提到分支/站点调整，机器人没采纳，请自己核对：%s" % h for h in _thread_hints(replies)]
+    out = ["*发布单审核*　%s 发出　*%d 个站、%d 个服务*" % (
+        fmt_ts(post_ts), len(post["sites"]), len({c["name"] for c in post["comps"]})), "", "*服务和分支*"]
+    out += [comp_line(c) for c in post["comps"]]
+    out += ["", "*站点*"]
+    last = None
+    for b, r in rows:
+        if b and b != last:
+            out.append("_%s_" % b)
+        last = b
+        out.append(r)
+    if bad:
+        out += ["", "*❌ 要先处理（%d）*" % len(bad)] + ["• " + x for x in bad]
+    if warn:
+        out += ["", "*⚠ 请留意*"] + ["• " + x for x in warn]
+    if post["others"] or post["notes"]:
+        out += ["", "*不由机器人发，注意先后顺序*"]
+        rest = post["notes"] + post["others"]
+        out += ["• " + re.sub(r"\s+", " ", x)[:120] for x in rest[:15]]
+        if len(rest) > 15:
+            out.append("• …还有 %d 行，看原文" % (len(rest) - 15))
+    if done:
+        out += ["", "✅ 发布单之后已经发过：%s%s" % (
+            "、".join(done), "（全部发完了，不用再发）" if len(done) == len(post["sites"]) else "")]
+    old = STATE["channels"].get(channel) or {}
+    text = "\n".join(out)
+    if bad:
+        text += "\n\n*没给确认按钮*：处理完上面的 ❌（让开发改发布单，或你手动 `@jenkins-bot 服务` 贴正确的清单）后重新发链接。"
+        say(text=text, blocks=_sections(text), thread_ts=thread)
+        return
+    lid = uuid.uuid4().hex[:12]
+    with _plans_lock:
+        for k in [k for k, v in LISTS.items() if time.time() - v["at"] > PLAN_TTL]:
+            LISTS.pop(k)
+        LISTS[lid] = {"post": post, "ref": ref, "raw": raw, "at": time.time(), "text": text}
+    foot = "确认只记清单，*不会触发发布*%s。15 分钟内有效。" % (
+        "；会替换 %s 记的旧清单（%d 个站）" % (fmt_ts(old.get("at", 0)), len(old.get("sites") or [])) if old.get("comps") else "")
+    say(text=text, thread_ts=thread, blocks=_sections(text) + [
+        {"type": "actions", "elements": [
+            {"type": "button", "action_id": "confirm_list", "style": "primary", "value": lid,
+             "text": {"type": "plain_text", "text": "确认清单（%d 个站）" % len(post["sites"])}},
+            {"type": "button", "action_id": "cancel_list", "value": lid,
+             "text": {"type": "plain_text", "text": "取消"}}]},
+        {"type": "context", "elements": [{"type": "mrkdwn", "text": foot}]}])
 
 
 # ---------------------------------------------------------------- 发版看板：频道里一条消息，发布中每分钟自动刷新
@@ -3547,12 +3743,78 @@ def on_cancel(ack, body, client):
         batch_mark(p.get("batch"), p["site"], "cancel", client)
 
 
+@bolt.action("confirm_list")
+def on_confirm_list(ack, body, client):
+    """发布单审核的「确认清单」：重新读一遍原文，没变才记成服务+站点清单。不触发任何构建。"""
+    ack()
+    user, ch = body["user"]["id"], body["channel"]["id"]
+    if user not in ALLOWED:
+        client.chat_postEphemeral(channel=ch, user=user, text="你没有发布权限，这个按钮只对授权的人有效。")
+        return
+    lid = body["actions"][0]["value"]
+    with _plans_lock:
+        a = LISTS.pop(lid, None)                 # 先摘：连点两下只记一次
+    if not a or time.time() - a["at"] > PLAN_TTL:
+        client.chat_postEphemeral(channel=ch, user=user, text="这份审核已失效（超过 15 分钟、已点过，或机器人重启过），请重新发链接。")
+        return
+    try:
+        m, _ = fetch_post(a["ref"])
+    except RuntimeError as e:
+        with _plans_lock:
+            LISTS[lid] = a                       # 没读到不算确认过，按钮还能点
+        client.chat_postEphemeral(channel=ch, user=user, text="没记清单：%s" % e)
+        return
+    mts = body["message"]["ts"]
+    if (m.get("text") or "") != a["raw"]:
+        txt = a["text"] + "\n\n*没记清单*：审核之后发布单被改过，请重新发链接再审一遍。"
+        client.chat_update(channel=ch, ts=mts, text=txt, blocks=_sections(txt))
+        return
+    post = a["post"]
+    with _state_lock:
+        old = STATE["channels"].get(ch) or {}
+        new = {"comps": post["comps"], "by": user, "at": time.time(), "text": comps_to_text(post["comps"]),
+               "sites": sorted(s["site"] for s in post["sites"]), "sites_text": release_link.sites_text(post["sites"]),
+               "src": {"channel": a["ref"][0], "ts": a["ref"][1]}}
+        if old.get("board"):
+            new["board"] = old["board"]
+        STATE["channels"][ch] = new
+        STATE["site_groups"].update({s["site"]: s["group"] for s in post["sites"] if s["group"]})
+        save_state(STATE)
+    log.info("confirm_list %s by %s: %s", a["ref"][1], user, new["sites"])
+    rlog(event="list", site=",".join(new["sites"]), user=user, src=a["ref"][1],
+         comps=["%s %s %s" % (c["name"], c["group"], c["expect"]) for c in post["comps"]])
+    txt = a["text"] + "\n\n*清单已记下*（<@%s> %s 确认），没有触发发布。接着 `@jenkins-bot %s` 逐站发。" % (
+        user, fmt_ts(time.time()), new["sites"][0].lower())
+    client.chat_update(channel=ch, ts=mts, text=txt, blocks=_sections(txt))
+    board_async(ch, create=True, new_round=True)
+
+
+@bolt.action("cancel_list")
+def on_cancel_list(ack, body, client):
+    ack()
+    with _plans_lock:
+        a = LISTS.pop(body["actions"][0]["value"], None)
+    txt = (a["text"] + "\n\n" if a else "") + "已取消，清单没动。"
+    client.chat_update(channel=body["channel"]["id"], ts=body["message"]["ts"], text=txt, blocks=_sections(txt))
+
+
 # ---------------------------------------------------------------- 入口
 def handle(text, channel, user, thread=None, say=None):
     """返回要回复的文本；出计划这种带按钮的由 cmd_plan 自己 say，返回 None。"""
     t = strip_mention(text)
     if not t or t.lower() in ("帮助", "help", "?", "？", "用法", "指令", "命令", "说明"):
         return HELP
+    # 发布单链接：必须排最前。「web ar035 <链接>」会把链接当成分支，所以带链接又带别的单行指令一律拒绝；
+    # 整份发布单（多行）里夹着 Slack 链接的，照旧当发布单处理
+    lk = release_link.find_link(t)
+    if lk == "many" and "\n" not in t:
+        return "一次只能贴一条发布单链接。"
+    if lk and lk != "many":
+        if not re.sub(r"(服务|站点|清单|发布单|审核|[:：\s])", "", lk[3]):
+            cmd_link(channel, lk[:3], thread, say)
+            return None
+        if "\n" not in t:
+            return "贴发布单链接时别带其它指令，只发 `@jenkins-bot <链接>`；清单确认后再 @ 站点。"
     if t.startswith("当前"):
         return cmd_current(channel)
     if t.startswith("记录"):
@@ -3609,6 +3871,9 @@ def _reply(event, say, thread):
 
 @bolt.event("app_mention")
 def on_mention(event, say):
+    if event.get("channel") in READONLY_CHANNELS:
+        log.info("只读频道 %s 里被 @，不响应", event.get("channel"))
+        return
     _reply(event, say, event.get("thread_ts") or event.get("ts"))
 
 
@@ -3686,8 +3951,8 @@ if __name__ == "__main__":
     if not (J_USER and J_TOKEN and app.JENKINS_URL):
         raise SystemExit("缺 JENKINS_URL / JENKINS_USER / JENKINS_API_TOKEN")
     os.makedirs(os.path.dirname(STATE_FILE), exist_ok=True)
-    log.info("jenkins-bot starting, state=%s, allowed=%s, socket=%s", STATE_FILE, sorted(ALLOWED),
-             SocketModeHandler.__module__)
+    log.info("jenkins-bot starting, state=%s, allowed=%s, readonly=%s, socket=%s", STATE_FILE, sorted(ALLOWED),
+             sorted(READONLY_CHANNELS), SocketModeHandler.__module__)
     resume_all(bolt.client)
     threading.Thread(target=board_ticker, daemon=True).start()
     # 通知发到 BOT_ALERT_CHANNEL；没配就发到 state 里最近用过的发版频道（频道 ID 不写进公开仓库）
