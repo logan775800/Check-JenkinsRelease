@@ -37,6 +37,7 @@
 | `SLACK_APP_TOKEN`（xapp-）`SLACK_BOT_TOKEN`（xoxb-） | 仓库外 `/data/release-bot/.env` | chmod 600 |
 | `BOT_ALLOWED_USERS` | 仓库外 `/data/release-bot/.env` | 能点「确认发布」的 Slack user id，逗号分隔。**空 = 谁都不能发**（安全默认）。加人 = 给他生产发布权限 |
 | `BOT_READONLY_CHANNELS` | 仓库外 `/data/release-bot/.env` | 只读频道 ID，逗号分隔：机器人进去只为了读发布单，那里有人 @ 它不响应 |
+| `BOT_H5_USERS` | 仓库外 `/data/release-bot/.env` | 前端开发名单 `U123:名字,U456:名字`（= Slack 用户组 @ym_web）：他们的一句话发版没写服务时按 H5Web。组里换人要手动改 |
 | `BOT_TZ` | compose | 消息里的时间时区，默认 `Asia/Dubai`（UTC+4） |
 | `BOT_STALE_HOURS` | 环境变量 | 服务清单多久没更新就不给确认按钮，默认 12 |
 | `BOT_BOARD_EVERY` | 环境变量 | 有站点在发布时看板刷新间隔（秒），默认 60 |
@@ -63,6 +64,7 @@
   - 只提醒不拦：换分支、版本倒退、分批、编辑过、超过 12 小时、线程里提到分支/站点调整。
   - 点确认时重新读原文，和审核时不一样就不记。审核 15 分钟有效，只在内存里（重启失效）。
   - 链接必须单独发：`web ar035 <链接>` 直接拒绝，否则链接会被当成分支。
+  - **一句话发版**（12-25）：链接指向的消息没有任何【发布…】段时走 `cmd_oneline`，如「ar013发一下feature/v3-uat」→ 贴出原话和识别结果 → 直接出发布计划，照旧点「确认发布」才发。只读链接指向的那一条，不去线程里找。没写服务时**看是谁说的**：在 `BOT_H5_USERS` 里 → H5Web（分支只有别的服务在用则拒绝）；不在 → 拒绝，要求写明服务。提问、否定、多个分支、没站点/分支一律拒绝并说原因。测试 `local/t_oneline.py`。
   - 测试：`local/t_release_link.py`（含真实发布单回放、和旧解析器对比）、`local/live_audit.py`（真 Jenkins 只读审核）。
 - **按视图发**（`web ar107 [分支]`）：`parse_view_cmd` 只认精确别名；必须在「服务清单」判断**之前**解析——发布单解析会把 `web ar107` 当成一行「web → ar107」把清单改坏。带分支 = 临时用，不改清单、不受过期限制。分支名长得像站点编号（新站分支叫 `ar110`）时，同一个编号第二次出现当分支：`web ar110 ar110`。
 - **后端只发 Fast-* 那套（12-24 起，取代 11-25 的「只发 Old」）**：Fast job 名 `ARxxx-服务`（无国家后缀，参数 `BUILD_NO` = `服务-Build` 的构建号，从那次编译拷包部署）。`app.keep_job` 把 Old-* 后端 job（带国家后缀）从计划和核对里排除；H5Web（Pages）和后台 Admin 不变。

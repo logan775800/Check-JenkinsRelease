@@ -58,6 +58,9 @@ PARAM_NAMES = ("TAG", "BRANCH_NAME", "BRANCH")   # 同 app.read_build：各类 j
 ALLOWED = {u.strip() for u in os.environ.get("BOT_ALLOWED_USERS", "").split(",") if u.strip()}
 # 只读频道（发布单所在的频道）：机器人进去只为了读发布单，那里有人 @ 它也不响应（12-25 他定），逗号分隔
 READONLY_CHANNELS = {c.strip() for c in os.environ.get("BOT_READONLY_CHANNELS", "").split(",") if c.strip()}
+# 前端开发（Slack @ym_web 的人）：他们说「ar013发一下feature/v3-uat」没写服务 = H5Web（12-25 他定：看是谁说的，不看哪个群）。
+# 格式 `U123:Roland,U456:Alex`，按 id 认人（有同名的停用账号）；机器人没有读用户组的权限，组里换人要手动改
+H5_USERS = dict((x.strip().split(":", 1) + [""])[:2] for x in os.environ.get("BOT_H5_USERS", "").split(",") if x.strip())
 PLAN_TTL = 15 * 60          # 计划出了 15 分钟没确认就作废：Jenkins 状态可能已经变了
 STALE_SERVICES = float(os.environ.get("BOT_STALE_HOURS", "12")) * 3600   # 服务清单多久没更新算「可能过期」
 POLL_EVERY = 8
@@ -1349,6 +1352,7 @@ HELP = """*jenkins-bot 操作用法*  （频道里 @jenkins-bot 加指令；私�
 *最省事：直接贴发布单链接* 　`@jenkins-bot https://…slack.com/archives/…`
 　 → 机器人读出 V1 的站点、服务、分支，逐站核对后列出来 → 你点 *确认清单* （只记清单，不发布）→ 再 `@jenkins-bot ar036` 逐站发。用了链接就不用做下面 1、2
 　 只取 V1；支付中台/工单/SQL 只列出来提醒。有看不懂的行就不给确认按钮
+　 链接指向一句话的也行（如「ar013发一下feature/v3-uat」）→ 直接出发布计划，点 *确认发布* 才发。要贴 *那一句* 的链接，不是线程开头的
 1. 记服务清单（每次发版先发一次）：`@jenkins-bot 服务` 换行贴「服务 → 分支」几行
 　 例：`Web → 分支：非中台 uat ／ 中台 feature/v3-uat` （`非中台：uat / 中台：feature/v3-uat` 这样带冒号也行）；整份发布单贴进来也行，站点清单和分组会一起记住
 　 贴完看机器人回的「已记下」：H5Web 应该是 *（非中台）uat* 和 *（中台）feature/v3-uat* 两条，分组名不对就别往下发
@@ -1612,6 +1616,69 @@ def audit_post(post, post_ts, jobs):
     return rows, bad, warn, done_sites
 
 
+def _branch_users(branch, jobs):
+    """哪些服务最近在用这个分支（各站最近一次 + 各 -Build 编过的）。"""
+    got = {j["comp"] for j in jobs.values() if j["last"] and app.ref_matches(j["last"], branch)}
+    for comp, bj in app.BUILD_JOB_OF.items():
+        if any(v and app.ref_matches(v, branch) for x in (_idx.get("bhist") or {}).get(bj, [])
+               for v in (x.get("want"), x.get("got"))):
+            got.add(comp)
+    return got
+
+
+def cmd_oneline(channel, ref, m, replies, thread, say):
+    """链接指向一句话发版（不是【发布…】格式的发布单）→ 直接出发布计划，照旧要点「确认发布」才发。
+    只看链接指向的那一条，不去线程里找别的话；看不准就说原因，不猜。"""
+    raw, ts = m.get("text") or "", float(ref[1])
+    quote = re.sub(r"\s+", " ", release_link.clean(raw)).strip()[:200]
+    p = release_link.parse_oneline(raw)
+    names = p.get("names")
+    who = H5_USERS.get(m.get("user") or "")      # None = 不在前端名单
+    if not p.get("why"):
+        jobs = jenkins_index(force=True)
+        if names:
+            src = "服务是原话写的"
+        elif who is None:
+            p["why"] = "没写发哪个服务，发消息的人也不在前端开发名单里"
+        else:
+            # 前端开发默认 H5Web；但这个分支只有别的服务在用 → 多半是写错了，不套默认
+            users = _branch_users(p["branch"], jobs)
+            if users and "Pages" not in users:
+                p["why"] = "没写服务，而 `%s` 是 %s 在用、H5Web 没用过" % (
+                    p["branch"], "、".join(sorted(app.COMPONENT_VIEW.get(u, u) for u in users)))
+            names, src = [("Pages", "web")], "没写服务，%s 是前端开发 → H5Web" % (who or "发消息的人")
+        if not p.get("why"):
+            miss = [s for s in p["sites"] if not any(j["site"] == s for j in jobs.values())]
+            if miss:
+                p["why"] = "Jenkins 上没有 %s" % "、".join(miss)
+    if p.get("why"):
+        say(text="这条消息不是发布单，按一句话发版也看不准：*%s* 。没有发布任何东西。\n> %s\n"
+                 "可以直接写：`@jenkins-bot web ar013 feature/v3-uat` （服务 + 站点 + 分支）" % (p["why"], quote), thread_ts=thread)
+        return
+    warn = list(p["notes"])
+    done = []
+    for s in p["sites"]:
+        js = [j for j in jobs.values() if j["site"] == s and j["comp"] in [n for n, _ in names]]
+        if js and all(j["ts"] > ts and j["result"] == "SUCCESS" and app.ref_matches(j["last"], p["branch"]) for j in js):
+            done.append(s)
+    if done:
+        warn.append("*这条消息之后已经发过*：%s，再确认就是重发" % "、".join(done))
+    if m.get("edited"):
+        warn.append("这条消息编辑过，按编辑后的内容")
+    if time.time() - ts > STALE_SERVICES:
+        warn.append("这是 %s 的消息（%s前），确认是不是这一条" % (fmt_ts(ts), _ago(ts)))
+    for x in replies:                            # 只提醒，不采纳
+        t = re.sub(r"\s+", " ", release_link.clean(x.get("text"))).strip()
+        if float(x["ts"]) > ts and not x.get("bot_id") and re.search(
+                r"不发|别发|先别|先不|不要|暂停|回滚|撤回|取消|分支|feature/|master", t):
+            warn.append("后面有人说（没采纳，自己核对）：%s %s" % (fmt_ts(float(x["ts"])), t[:100]))
+    say(text="*读到的发版消息*　%s\n> %s\n识别为：*%s* 　%s　`%s`　_%s_%s" % (
+        fmt_ts(ts), quote, "、".join(_view_name(n) for n, _ in names), " ".join(p["sites"]), p["branch"], src,
+        "".join("\n⚠ " + w for w in warn[:6])), thread_ts=thread)
+    cmd_plan(channel, " ".join(p["sites"]), thread, say, view=(names, p["sites"], p["branch"]), sites=p["sites"],
+             bulk=len(p["sites"]) > MAX_PLAN_SITES)
+
+
 def cmd_link(channel, ref, thread, say):
     """`@jenkins-bot <发布单链接>`：只读 + 审核；确认按钮只记清单。"""
     try:
@@ -1620,6 +1687,8 @@ def cmd_link(channel, ref, thread, say):
         say(text=str(e), thread_ts=thread)
         return
     raw, post_ts = m.get("text") or "", float(ref[1])
+    if not release_link.split_sections(release_link.clean(raw)):      # 一个【发布…】段都没有 → 一句话发版
+        return cmd_oneline(channel, ref, m, replies, thread, say)
     post = release_link.parse_post(raw)
     if not post["comps"]:
         out = ["这张发布单里没有机器人能发的 V1 服务，清单没动。"]

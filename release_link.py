@@ -248,3 +248,52 @@ def sites_text(sites):
             out.append(g + "站")
         out += ["%s→%s" % (s["site"], s["name"] or s["site"].lower()) for s in rows]
     return "\n".join(out)
+
+
+# ---------------------------------------------------------------- 一句话发版（12-25 他要的）：「ar013发一下feature/v3-uat」
+# 编号后面常直接跟中文（ar013发一下），\b 在这里不成立，不能用 app.parse_sites
+_SITE1 = re.compile(r"(?i)(?<![A-Za-z0-9])AR[-_ ]?0*(\d{1,4})(?!\d)")
+_BARE = re.compile(r"(?<![A-Za-z0-9._/\-])(\d{3})(?=\s*(?:先|再|也|站|帮|麻烦|重新?|发))")      # 「046先发一下」
+_BR1 = re.compile(r"(?i)(?<![A-Za-z0-9_./\-])((?:origin/)?(?:feature|masterBranch|release|hotfix|bugfix)/[A-Za-z0-9._/\-]+"
+                  r"|(?:origin/)?master(?:_V[A-Za-z0-9._]+)?|(?:origin/)?(?:v3-)?uat|main-[0-9.]+)(?![A-Za-z0-9_/\-])")
+_DO = re.compile(r"发|更新|部署")
+_NO = re.compile(r"[?？]|吗|是不是|为什么|有没有|不发|别发|先别|先不|不要|不用|还没|没有?发|暂停|暂缓|回滚|撤回|取消|除了|除外")
+_NOT_H5 = re.compile(r"后台|代理|工单|支付|代付|采集|开奖|中台|接口|数据库|(?i:\bsql\b)|定时")
+_H5 = re.compile(r"(?i)前端|会员端|(?<![A-Za-z])h5(?![A-Za-z])")
+
+
+def parse_oneline(raw):
+    """一句话 -> {"sites","branch","names":[(组件,写法)],"notes"} 或 {"why": 看不懂的原因}。没写服务时 names 为空，由调用方定。"""
+    t = re.sub(r"\s+", " ", clean(re.sub(r"<https?://[^>]*>", " ", raw or ""))).strip()
+    notes = []
+    sites = sorted({"AR" + m.group(1).zfill(3) for m in _SITE1.finditer(t)})
+    brs = sorted({m.group(1).rstrip(".") for m in _BR1.finditer(t)})
+    if not sites:
+        bare = sorted(set(_BARE.findall(t)))
+        if bare and brs:
+            sites = ["AR" + x for x in bare]
+            notes.append("原话只写了 %s，按 %s 处理" % ("、".join(bare), "、".join(sites)))
+    if not sites:
+        return {"why": "没写站点编号"}
+    if not brs:
+        return {"why": "没写分支"}
+    if len(brs) > 1:
+        return {"why": "写了多个分支（%s），分不清发哪个" % "、".join(brs)}
+    if not _DO.search(t):
+        return {"why": "没说要发布"}
+    m = _NO.search(t)
+    if m:
+        return {"why": "里面有「%s」，像是提问或者不让发" % m.group(0)}
+    names = []
+    rest = _BR1.sub(" ", _SITE1.sub(" ", t))
+    for tok in re.findall(r"[A-Za-z][A-Za-z0-9_\-]*", rest):
+        name, _, _ = app.resolve_component(tok)
+        if name and name not in [n for n, _ in names]:
+            names.append((name, tok))
+    m = _H5.search(rest)
+    if m and "Pages" not in [n for n, _ in names]:
+        names.append(("Pages", m.group(0)))
+    m = _NOT_H5.search(rest)
+    if m:                                        # 「前端和后台都发一下」只认出一半比全认不出更危险
+        return {"why": "提到了「%s」，看不准要发哪个服务" % m.group(0)}
+    return {"sites": sites, "branch": brs[0], "names": names, "notes": notes}
